@@ -1,0 +1,122 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod organizer;
+
+use serde::Serialize;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+
+/// Shared "stop" flag for the running scan/apply/undo; set by the `cancel` command.
+#[derive(Default)]
+struct Cancel(Arc<AtomicBool>);
+
+#[derive(Serialize, Clone)]
+struct ProgressEvent {
+    stage: &'static str,
+    done: usize,
+    total: usize,
+}
+
+/// Run blocking filesystem work off the UI thread, emitting throttled `progress` events.
+async fn blocking<T: Send + 'static>(
+    app: AppHandle,
+    f: impl FnOnce(organizer::Progress) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // Core reports every item; forward at most ~10/s, plus every stage change and completion.
+        let last = Cell::new((Instant::now() - Duration::from_secs(1), ""));
+        let progress = |stage: &'static str, done: usize, total: usize| {
+            let (t, s) = last.get();
+            if stage != s || done == total || t.elapsed() >= Duration::from_millis(100) {
+                last.set((Instant::now(), stage));
+                let _ = app.emit("progress", ProgressEvent { stage, done, total });
+            }
+        };
+        f(&progress)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Reset the stop flag for a new job and hand the job its own handle.
+fn start(cancel: &State<Cancel>) -> Arc<AtomicBool> {
+    cancel.0.store(false, Relaxed);
+    cancel.0.clone()
+}
+
+#[tauri::command]
+async fn pick_folder(app: AppHandle) -> Option<String> {
+    let path = app.dialog().file().blocking_pick_folder()?.into_path().ok()?;
+    // Image previews: the webview may read files only inside folders the user picked.
+    let _ = app.asset_protocol_scope().allow_directory(&path, true);
+    Some(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn analyze(app: AppHandle, cancel: State<'_, Cancel>, root: String, min_sim: f32, singletons: bool) -> Result<Vec<organizer::Group>, String> {
+    let stop = start(&cancel);
+    blocking(app, move |p| organizer::analyze(Path::new(&root), min_sim, singletons, p, &stop)).await
+}
+
+#[tauri::command]
+async fn apply(
+    app: AppHandle,
+    cancel: State<'_, Cancel>,
+    root: String,
+    moves: Vec<organizer::MoveReq>,
+    trash: Vec<String>,
+) -> Result<organizer::ApplyResult, String> {
+    let stop = start(&cancel);
+    blocking(app, move |p| Ok(organizer::apply(Path::new(&root), &moves, &trash, p, &stop))).await
+}
+
+/// Folder picker for a group's destination. Returns the path relative to `root`
+/// (None if the dialog was closed); folders outside `root` are refused.
+#[tauri::command]
+async fn pick_target(app: AppHandle, root: String, current: String) -> Result<Option<String>, String> {
+    let root = PathBuf::from(root);
+    let start = root.join(&current);
+    let start = if start.is_dir() { start } else { root.clone() };
+    let Some(picked) = app.dialog().file().set_directory(start).blocking_pick_folder() else { return Ok(None) };
+    let picked = picked.into_path().map_err(|e| e.to_string())?;
+    let (root_c, picked_c) = (root.canonicalize().map_err(|e| e.to_string())?, picked.canonicalize().map_err(|e| e.to_string())?);
+    let rel = picked_c
+        .strip_prefix(&root_c)
+        .map_err(|_| format!("Please choose a folder inside {}", root.display()))?;
+    Ok(Some(rel.to_string_lossy().replace('\\', "/")))
+}
+
+#[tauri::command]
+async fn undo_last(app: AppHandle, cancel: State<'_, Cancel>, root: String) -> Result<organizer::ApplyResult, String> {
+    let stop = start(&cancel);
+    blocking(app, move |p| {
+        let root = Path::new(&root);
+        let log = organizer::latest_undo_log(root).ok_or("Nothing to undo in this folder")?;
+        organizer::undo(root, &log, p, &stop)
+    })
+    .await
+}
+
+#[tauri::command]
+fn cancel(cancel: State<Cancel>) {
+    cancel.0.store(true, Relaxed);
+}
+
+#[tauri::command]
+fn can_undo(root: String) -> bool {
+    organizer::latest_undo_log(Path::new(&root)).is_some()
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Cancel::default())
+        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo])
+        .run(tauri::generate_context!())
+        .expect("error while running Organize");
+}

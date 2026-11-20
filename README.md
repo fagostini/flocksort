@@ -1,0 +1,204 @@
+# Organize: offline file re-organiser
+
+A desktop app that helps tidy up large, messy folders. It scans a folder, groups files that belong together (by **type**, **name** and **content**) and proposes where to move them, either into a folder where similar files already live or into a new folder named after the group.
+
+- **Fully offline**: no network access, no cloud, no AI service.
+- **Deletes only when you ask**: deleting is an explicit per-file choice, and deleted files go to the system Trash, so they can be recovered.
+- **You stay in control**: nothing changes until you review and confirm, and every move can be undone.
+
+Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/JS with no npm or build step.
+
+---
+
+## Features
+
+**Grouping**
+- Groups files by **type family**: documents, spreadsheets, presentations, images, audio, video, archives, code. Different types are never mixed.
+- Matches files by **name similarity**: names are split into words, and numbers, dates and noise words (`copy`, `final`, `v2`, `IMG`, `DSC`, …) are ignored, so `Invoice_Enel_2024_01.pdf` and `invoice-enel-march final.pdf` match.
+- Matches files by **content similarity**: reads text from PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB, EML, TXT, MD, CSV, TEX and RTF.
+- **Adjustable similarity threshold**: a slider sets how loose or strict the groups are.
+- **Automatic group names** from the most typical words in each group (e.g. *Invoice Enel*, *Holiday Rome*).
+
+**Proposals**
+- **Move to existing folder:** stragglers join the folder where most similar files already are.
+- **Create new folder:** scattered files, or files mixed into a cluttered folder like `Downloads`, get their own folder.
+- **Year subfolders** for large groups spanning several years (EXIF capture date for photos).
+- **Sort loose files by type:** files at the top level with nothing similar go to `Documents/`, `Images/`, … (optional).
+- Every proposal explains **why** it was made and shows a **similarity score**.
+
+**Review & control**
+- One colour-coded card per group that reads as a sentence: **Move** *N files from X* **→ Into** *folder Y*.
+- **Image previews on demand**: off by default (fast, and nothing is loaded until you ask). Turn them on for all groups with the global **Image previews** switch (remembered between sessions) or per group with the card's **Previews** switch. A full-size viewer (←/→ to browse) is available any time by clicking an image tile.
+- **Side-by-side comparison**: for "join existing folder" proposals, the files already in that folder are shown under the files to move.
+- **Destination folder**: type the path, or click **Browse…** to pick a folder with the system dialog. Only folders inside the chosen folder are accepted.
+- **Collapsible cards** with a one-line summary ("5 files → Photos/Rome") when collapsed; **Expand / Collapse** all from the toolbar. With more than 12 groups, cards start collapsed so the list is easy to scan.
+- Per-file **Move / Keep / Delete** choice, **Set all** per group, per-group on/off switch, bulk include/skip, and filter chips by proposal type.
+- **Remembers kept files** per folder: files you chose to keep are pre-set to Keep on the next scan.
+- **Delete duplicates**: files already in the destination can be marked **Delete** too, e.g. after spotting a duplicate in the comparison row.
+- Running total at the bottom ("11 files will be moved into 4 folders · 1 file will be deleted") and a confirmation dialog listing every destination folder and, separately in red, every file to delete.
+
+**Safety**
+- **Nothing is deleted unless you choose Delete** for that file, and deleted files go to the **system Trash / Recycle Bin**, not removed permanently.
+- **Undo** for every apply's moves, repeatable to go back several steps, and retryable if partially blocked. Deleted files are restored from the system Trash.
+- No overwrites: name clashes get a ` (1)` suffix.
+- Moves cannot leave the chosen folder.
+- Hidden files, symlinks and dev folders (`node_modules`, `target`, …) are left alone.
+- Corrupt or encrypted files are skipped gracefully; the scan never aborts.
+
+**Other**
+- 100% offline and local; no account or network needed.
+- Light and dark theme follow the system; keyboard navigable.
+- **Progress bar with stages** (Count files → Read names & contents → Group similar files) showing "1,240 of 8,500 · 14%". It appears only for jobs longer than half a second.
+- **Cancel** a running scan (nothing changes), apply (stops before the next file; moves already done stay and can be undone) or undo (files not yet restored stay in the undo log; run Undo again to finish).
+- Responsive UI: all work runs in the background.
+
+---
+
+## Requirements
+
+| | |
+|---|---|
+| Rust toolchain | stable, **1.85 or newer** (developed with 1.100). Install via [rustup](https://rustup.rs). |
+| Linux | WebKitGTK 4.1 and related system libraries (see below) |
+| macOS | Xcode Command Line Tools (`xcode-select --install`) |
+| Windows | Microsoft C++ Build Tools and WebView2 (preinstalled on Windows 10/11) |
+
+Linux system packages (Debian/Ubuntu):
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
+  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+```
+
+For other distributions see [Tauri prerequisites](https://tauri.app/start/prerequisites/).
+
+The Tauri CLI is only needed to build installers (`cargo install tauri-cli --version '^2' --locked`).
+
+## Installation
+
+```bash
+git clone <repo-url> organize
+cd organize/src-tauri
+cargo build --release
+```
+
+The binary is written to `src-tauri/target/release/organize`. Copy it anywhere on your `PATH`, or run it from there.
+
+### Installers
+
+```bash
+cd src-tauri
+cargo tauri build
+```
+
+Bundles for the current platform are written to `src-tauri/target/release/bundle/` (`.deb`, `.rpm`, `.AppImage` on Linux; `.app`, `.dmg` on macOS; `.msi`, `.exe` on Windows). Installers must be built on the platform they target.
+
+If you change the icon, regenerate all sizes from a 1024×1024 PNG with `cargo tauri icon path/to/icon.png`.
+
+### Development
+
+Run it directly:
+
+```bash
+cd src-tauri
+cargo run
+```
+
+Run the tests:
+
+```bash
+cd src-tauri
+cargo test
+```
+
+## Usage
+
+> **Tip:** the first time, try it on a *copy* of a messy folder.
+
+1. **Choose folder…**: pick the folder to tidy (e.g. `Downloads`, `Documents`).
+2. **Adjust the settings** (optional):
+   - **Similarity** (0.2–0.9, default 0.5): lower values make bigger, looser groups; higher values make smaller, stricter groups.
+   - **Sort loose top-level files into type folders**: files directly in the chosen folder that are similar to nothing else go to `Documents/`, `Images/`, `Spreadsheets/`, …
+3. **Analyze**: the folder is scanned in three stages: count files, read names & contents, group similar files. On large folders a progress bar shows the current stage and percentage; **Cancel** stops the scan without changing anything.
+4. **Review the proposals.** Each card is one group and shows:
+   - its name (the most typical words in the group, e.g. *Invoice Enel*), and a switch to include or skip the whole group
+   - the kind of proposal (colour-coded):
+     - 🟩 **Move to existing folder**: most of the group already lives in one folder, so the stragglers join it.
+     - 🟧 **Create new folder**: the files are scattered, or mixed with unrelated files, so a new folder is proposed inside the deepest folder they share. Groups of 15+ files spanning several years are split into year subfolders (EXIF date for photos, modification date otherwise).
+     - 🟪 **Sort by type**: loose top-level files with nothing similar.
+   - why it was proposed and how similar the files are
+   - the plan: **Move** *N files from …* **→ Into** a destination folder (relative to the chosen folder). Edit the path directly or click **Browse…**
+   - a tile per file showing where it comes from and where it goes, with a **Move / Keep / Delete** choice (**Set all** changes the whole group)
+   - for "join existing folder": the files already there, for comparison, each with **Keep / Delete**.
+
+   Previews are off by default: switch on **Image previews** in the toolbar (all groups) or **Previews** on a card (that group only).
+   Click an image tile to open the full-size viewer: browse with ← / →, and choose Move / Keep / Delete from there too.
+   Files you leave on **Keep** (or in a skipped group) when you apply are remembered for that folder: the next Analyze shows them again but already set to Keep, and groups where every file was kept start skipped, at the bottom. Set a file back to Move to forget it.
+   The filter chips (*All / Join existing folder / New folder / Sort by type*) only change what you see; **Include all shown / Skip all shown** act on the visible cards.
+5. **Review & apply…**: the bottom bar shows how many files will be moved and deleted. The confirmation lists every destination folder and, in red, every file going to the Trash. Everything included is applied, whatever the current filter.
+6. **Undo last apply**: puts every moved file back where it was and removes folders the app created, if they are now empty. Repeat it to undo earlier applies. **Cancel** stops it; the files not yet restored stay in the log for the next Undo. Deleted files are not restored by Undo: restore them from your system Trash.
+
+### What gets scanned
+
+- Everything under the chosen folder, recursively.
+- **Skipped:** hidden files and folders (names starting with `.`), `node_modules`, `target`, `__pycache__`, symlinks, and files whose names are not valid UTF-8.
+- **Content is read from:** PDF (up to 30 MB, 10 s each), DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB, EML (subject + body text), TXT, MD, CSV, TEX and RTF. Other files are grouped by name and type only.
+
+### Safety details
+
+- If a file with the same name already exists at the destination, the moved file is renamed (`report (1).pdf`); nothing is overwritten.
+- Target folders that try to leave the chosen folder (`../`, absolute paths, or a folder outside it picked with Browse…) are rejected.
+- Deleting uses the system Trash (freedesktop Trash on Linux, Trash on macOS, Recycle Bin on Windows). Files are trashed before moves run. Only regular files inside the chosen folder can be deleted.
+- Moves across filesystems fall back to copy, then size check, then removing the original.
+- Each apply writes an undo log `.organize-undo-<timestamp>.json` in the chosen folder. If an undo partially fails (e.g. a file was moved again meanwhile) or is cancelled, the remaining entries stay in the log so you can retry.
+- Analyze keeps a cache `.organize-cache.json` in the chosen folder with the text read from each file (keyed by name, size and modified time, so it still applies after files are moved). Re-scans only read new or changed files. Delete the file to force a full re-read; in read-only folders nothing is cached.
+
+## How it works
+
+1. **Scan**: walk the folder and collect for each file its type family (from the extension), its year, its name tokens and its content tokens.
+   - Name tokens: split on `_ - . space`, camelCase and letter/digit boundaries; numbers and noise words (`copy`, `final`, `img`, `dsc`, …) are dropped. `Invoice_Enel_2024_03-final.pdf` gives `invoice enel`.
+2. **Vectorise**: separate TF-IDF vectors for names and contents. Similarity is the cosine similarity, averaged across name and content when both are available.
+3. **Cluster**: average-linkage hierarchical clustering (`kodama`) within each type family, cut at the chosen similarity.
+4. **Propose**: pick each cluster's "home" folder, or create a new folder, as described above.
+
+All logic lives in `src-tauri/src/organizer.rs`, which has no Tauri dependency.
+
+## Project layout
+
+```
+src-tauri/
+  Cargo.toml, build.rs, tauri.conf.json, capabilities/, icons/
+  src/organizer.rs   scan, grouping, proposals, apply, undo, tests
+  src/main.rs        Tauri commands (thin wrapper)
+ui/
+  index.html, main.js, style.css
+```
+
+## Limitations
+
+- **Lexical, not semantic.** Files are similar only if they share words. "bill" and "invoice", or files in different languages, won't match.
+- **Scanned PDFs / images of text** have no text layer, so they are grouped by name only (no OCR).
+- **Deleted files can't be undone in the app.** "Undo last apply" only reverses moves. Trashed files must be restored from the system Trash, which on Linux may not work for files on some removable or network drives.
+- **Browse… cannot create folders reliably on every platform.** Some system dialogs offer "New folder", others don't. To create a new folder, type its name in the path field (it's created on apply).
+- **Progress is per file, not per byte.** One huge or awkward PDF can hold the bar still for a while, and during grouping the bar speeds up towards the end of each file type.
+- **Scale:** clustering compares every pair of files within a type family. Above 6,000 files of one type it falls back to grouping files whose names contain exactly the same words (weaker grouping).
+- **PDF text extraction is best-effort.** Some PDFs (unusual fonts, broken content streams) can't be read by `pdf-extract`. The app then retries with `lopdf` on the first 2 pages, and if that fails too, groups the file by name only. Each PDF gets 10 seconds; past that it is grouped by name (the stuck parser keeps running in the background until it finishes).
+- **Fixed heuristics.** "Home" means the folder holds at least half of the group and the group is at least ⅓ of that folder; year split starts at 15 files. These rules are not configurable yet.
+- **Previews** cover formats the system web view can display (JPEG, PNG, GIF, WebP, BMP, SVG, AVIF). HEIC and RAW photos show a type badge, and there is no preview for PDFs or documents yet. Thumbnails are the full images scaled down, so groups with hundreds of large photos can be slow to scroll.
+- **Only the top 3 words** form a group's label; labels can be odd for mixed groups (just edit the target).
+- **Content formats:** XLSX reads only shared strings (not numbers or formulas); EML has no MIME decoding, so base64-only bodies and encoded subjects give little text.
+- **Undo only covers moves made by the app.** If files are changed by other programs between apply and undo, those entries are reported and kept for retry.
+- Proposals are recomputed on each Analyze (file text comes from the cache; grouping reruns). Your edits to targets are not saved, only which files you kept.
+
+## Possible next steps
+
+- **Semantic grouping:** an offline embedding model (e.g. the `fastembed` crate, ~80 MB ONNX model) so documents about the same topic group together even with different wording or language.
+- **OCR** for scanned PDFs and photos of documents (Tesseract).
+- **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
+- **Better UI:** drag & drop files between groups, merge/split groups, before/after folder tree preview.
+- **More previews:** first-page PDF thumbnails, text snippets for documents, HEIC/RAW support, and cached small thumbnails for very large photo folders.
+- **Settings** for the home/year-split heuristics, ignore patterns, and custom type families.
+- **Rules & watch mode:** save accepted decisions as rules ("PDFs with *enel* go to `Docs/Invoices`") and apply them automatically to new files in `Downloads`.
+- **Scale:** approximate nearest-neighbour or MinHash blocking for folders with tens of thousands of files.
+- **Signed installers** (macOS notarisation, Windows code signing) and auto-update.
+- **CLI front-end** reusing `organizer.rs` for scripting and headless use.

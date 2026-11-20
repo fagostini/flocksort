@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Organize</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="appbar">
+    <div class="brand">
+      <span class="logo" data-icon="logo" aria-hidden="true"></span>
+      <div>
+        <h1>Organize</h1>
+        <p class="muted small">Offline file re-organiser · deletes only when you ask, and only to the Trash</p>
+      </div>
+    </div>
+    <button id="undo" class="ghost with-icon" disabled title="Put back the files moved by the last apply"><span data-icon="undo"></span>Undo last apply</button>
+  </header>
+
+  <section class="panel setup" aria-label="Scan settings">
+    <div class="field folder-field">
+      <span class="field-label">Folder</span>
+      <div class="folder-row">
+        <button id="pick" class="with-icon"><span data-icon="folder"></span>Choose…</button>
+        <div class="folder-name">
+          <strong id="root-name" class="muted">No folder selected</strong>
+          <span id="root" class="path muted small"></span>
+        </div>
+      </div>
+    </div>
+    <div class="field">
+      <label class="field-label" for="sim">Grouping</label>
+      <div class="slider-row">
+        <span class="small muted">Loose</span>
+        <input id="sim" type="range" min="0.2" max="0.9" step="0.05" value="0.5">
+        <span class="small muted">Strict</span>
+        <output id="simval" for="sim">50%</output>
+      </div>
+    </div>
+    <div class="field">
+      <span class="field-label">Loose files</span>
+      <label class="check">
+        <input id="single" type="checkbox" class="switch-input" checked>
+        <span>Sort into type folders</span>
+      </label>
+    </div>
+    <button id="analyze" class="primary big" disabled>Analyze</button>
+  </section>
+
+  <section id="busy" class="panel busy" hidden aria-label="Progress">
+    <div class="busy-row">
+      <span id="busy-label">Working…</span>
+      <span id="busy-pct" class="muted"></span>
+      <button id="cancel" class="ghost small-btn">Cancel</button>
+    </div>
+    <progress id="bar" aria-labelledby="busy-label"></progress>
+    <ol id="stages" class="stages">
+      <li data-stage="counting">Count files</li>
+      <li data-stage="reading">Read names &amp; contents</li>
+      <li data-stage="grouping">Group similar files</li>
+    </ol>
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+
+  <nav id="summary" class="summary" hidden aria-label="Filter proposals">
+    <div id="chips" class="chips"></div>
+    <div class="bulk">
+      <label class="tool">
+        <button id="previews" type="button" class="switch sm" role="switch" aria-checked="false" aria-label="Image previews for all groups"><span class="knob"></span></button>
+        <span class="with-icon"><span data-icon="image"></span>Previews</span>
+      </label>
+      <span class="divider" aria-hidden="true"></span>
+      <div class="btn-group" role="group" aria-label="Shown groups">
+        <button id="expand-all" class="small-btn" title="Expand all shown groups">Expand</button>
+        <button id="collapse-all" class="small-btn" title="Collapse all shown groups">Collapse</button>
+      </div>
+      <div class="btn-group" role="group" aria-label="Include or skip shown groups">
+        <button id="inc-all" class="small-btn" title="Include every shown group and move all its files">Include all</button>
+        <button id="skip-all" class="small-btn" title="Skip every shown group">Skip all</button>
+      </div>
+    </div>
+  </nav>
+
+  <main id="groups">
+    <div class="empty">
+      <div class="empty-icon" data-icon="folder" aria-hidden="true"></div>
+      <p><strong>Choose a folder and press Analyze.</strong></p>
+      <p class="muted">You'll get a list of proposals to review. Nothing changes until you confirm.</p>
+    </div>
+  </main>
+
+  <footer id="actionbar" class="actionbar" hidden>
+    <span id="totals"></span>
+    <button id="apply" class="primary big">Review &amp; apply…</button>
+  </footer>
+
+  <dialog id="confirm">
+    <form method="dialog">
+      <h2 id="confirm-title">Move these files?</h2>
+      <p id="confirm-text"></p>
+      <ul id="confirm-list" class="confirm-list"></ul>
+      <div id="confirm-trash" class="confirm-trash" hidden>
+        <p id="confirm-trash-title" class="with-icon"></p>
+        <ul id="confirm-trash-list" class="confirm-list"></ul>
+        <p class="small">These can be restored from your system Trash, not with the app's Undo.</p>
+      </div>
+      <p class="muted small">Moves can be undone afterwards with "Undo last apply".</p>
+      <menu>
+        <button value="cancel">Cancel</button>
+        <button id="confirm-ok" value="ok" class="primary">Move files</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="viewer" class="viewer" aria-label="Image preview">
+    <div class="viewer-top">
+      <span id="v-pos" class="muted small"></span>
+      <button id="v-close" class="ghost icon-btn" aria-label="Close preview"><span data-icon="close"></span></button>
+    </div>
+    <div class="viewer-stage">
+      <button id="v-prev" class="nav" aria-label="Previous image"><span data-icon="left"></span></button>
+      <img id="v-img" alt="">
+      <button id="v-next" class="nav" aria-label="Next image"><span data-icon="right"></span></button>
+    </div>
+    <div class="viewer-info">
+      <div>
+        <strong id="v-name"></strong>
+        <p id="v-path" class="muted small path"></p>
+      </div>
+      <div id="v-actions"></div>
+    </div>
+  </dialog>
+
+  <script src="main.js"></script>
+</body>
+</html>

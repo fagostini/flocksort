@@ -1,0 +1,1056 @@
+//! Offline file re-organiser core: scan, group, propose, apply, undo.
+//! No Tauri deps here so it stays unit-testable (and reusable by a CLI later).
+//! Never deletes user files: only moves them, and every apply writes an undo log.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{SystemTime, UNIX_EPOCH};
+use walkdir::WalkDir;
+
+// ponytail: O(n²) pairwise matrix per type family; above this we group by exact name signature
+// instead. Upgrade path: blocking/ANN (e.g. MinHash LSH) if real folders exceed it.
+const MAX_CLUSTER_FAMILY: usize = 6000;
+const YEAR_SPLIT_MIN: usize = 15; // new folders this big get per-year subfolders
+const MAX_TEXT_CHARS: usize = 8000;
+const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
+const UNDO_PREFIX: &str = ".organize-undo-";
+const CACHE_FILE: &str = ".organize-cache.json";
+/// Bump when text extraction changes, so old cached words are re-read.
+const CACHE_VERSION: u32 = 1;
+
+const NAME_STOP: &[&str] = &[
+    "copy", "copia", "final", "finale", "new", "nuovo", "old", "draft", "bozza", "the", "and", "for",
+    "of", "di", "del", "della", "la", "il", "le", "img", "dsc", "dscn", "pxl", "file", "doc",
+    "untitled", "senza", "titolo", "rev",
+];
+const CONTENT_STOP: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "you", "your", "our", "not",
+    "have", "has", "will", "can", "all", "but", "any", "per", "con", "che", "non", "una", "dei",
+    "delle", "sono", "alla", "nel", "nella", "gli", "come", "anche", "più", "dal", "dalla",
+];
+
+struct FileInfo {
+    rel: String,
+    parent: String,
+    family: &'static str,
+    year: Option<i64>,
+    name_tokens: Vec<String>,
+    content_tokens: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct FileMove {
+    pub src: String,
+    /// Optional subfolder under the group's target (e.g. a year).
+    pub sub: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Group {
+    pub label: String,
+    /// "existing" = join similar files' folder, "new" = create folder, "type" = loose file by type.
+    pub kind: String,
+    pub target: String,
+    pub reason: String,
+    pub score: f32,
+    pub family: String,
+    pub files: Vec<FileMove>,
+    /// Group members already in the target (sample), shown in the UI for comparison.
+    pub already: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct MoveReq {
+    pub src: String,
+    pub dir: String,
+}
+
+#[derive(Serialize, Deserialize, Default, Debug)]
+struct UndoLog {
+    moves: Vec<(String, String)>,
+    created_dirs: Vec<String>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct ApplyResult {
+    pub moved: usize,
+    pub trashed: usize,
+    pub errors: Vec<String>,
+    /// Stopped early by the user.
+    pub cancelled: bool,
+}
+
+// ---------- scan ----------
+
+fn family(ext: &str) -> &'static str {
+    match ext {
+        "pdf" | "doc" | "docx" | "odt" | "rtf" | "txt" | "md" | "tex" | "pages" | "epub" | "eml" => "Documents",
+        "xls" | "xlsx" | "ods" | "csv" | "numbers" => "Spreadsheets",
+        "ppt" | "pptx" | "odp" | "key" => "Presentations",
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "webp" | "svg" | "raw"
+        | "cr2" | "nef" | "dng" => "Images",
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => "Audio",
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" => "Video",
+        "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz" => "Archives",
+        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "java" | "go" | "rb" | "sh" | "html"
+        | "css" | "json" | "xml" | "yaml" | "yml" | "toml" | "ipynb" => "Code",
+        _ => "Other",
+    }
+}
+
+fn name_tokens(stem: &str) -> Vec<String> {
+    fn flush(out: &mut Vec<String>, cur: &mut String) {
+        let t = cur.to_lowercase();
+        cur.clear();
+        if t.chars().count() >= 2 && !t.chars().all(|c| c.is_ascii_digit()) && !NAME_STOP.contains(&t.as_str()) {
+            out.push(t);
+        }
+    }
+    let (mut out, mut cur, mut prev) = (Vec::new(), String::new(), None::<char>);
+    for c in stem.chars() {
+        let boundary = match prev {
+            // camelCase and letter<->digit switches split tokens: "InvoiceEnel2024" -> invoice enel 2024
+            Some(p) => (p.is_lowercase() && c.is_uppercase()) || (p.is_alphabetic() != c.is_alphabetic()),
+            None => false,
+        };
+        if boundary || !c.is_alphanumeric() {
+            flush(&mut out, &mut cur);
+        }
+        if c.is_alphanumeric() {
+            cur.push(c);
+        }
+        prev = Some(c);
+    }
+    flush(&mut out, &mut cur);
+    out
+}
+
+fn content_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphabetic())
+        .filter(|w| (3..=30).contains(&w.chars().count()))
+        .map(str::to_lowercase)
+        .filter(|w| !CONTENT_STOP.contains(&w.as_str()))
+        .take(400)
+        .collect()
+}
+
+/// Text of an office-style zip (docx/xlsx/pptx/odf/epub): every entry `want` accepts, XML tags
+/// stripped, a space after each paragraph-closing tag.
+fn zip_xml_text(path: &Path, want: impl Fn(&str) -> bool, para_close: &str) -> Option<String> {
+    let mut z = zip::ZipArchive::new(fs::File::open(path).ok()?).ok()?;
+    let mut buf = Vec::new();
+    for i in 0..z.len() {
+        let Ok(mut f) = z.by_index(i) else { continue };
+        if want(f.name()) && buf.len() < 2_000_000 {
+            f.by_ref().take(2_000_000 - buf.len() as u64).read_to_end(&mut buf).ok()?;
+            buf.push(b' ');
+        }
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    let xml = String::from_utf8_lossy(&buf);
+    let (mut out, mut rest) = (String::new(), &xml[..]);
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find('>') else { break };
+        if rest[i + 1..].starts_with(para_close) {
+            out.push(' ');
+        }
+        rest = &rest[i + j + 1..];
+    }
+    Some(out)
+}
+
+thread_local! {
+    static QUIET_PANICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, turning a panic into `None` without printing it. Third-party PDF/font parsers panic on
+/// odd files; that must not abort the scan or flood stderr. Panics elsewhere still print normally.
+fn quiet_catch<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !QUIET_PANICS.with(|q| q.get()) {
+                default(info)
+            }
+        }));
+    });
+    QUIET_PANICS.with(|q| q.set(true));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten();
+    QUIET_PANICS.with(|q| q.set(false));
+    r
+}
+
+const PDF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `pdf_text_inner` on a worker thread; gives up after PDF_TIMEOUT.
+// ponytail: a timed-out worker can't be killed, it runs on in the background until the parser
+// finishes. Fine for the rare pathological file; a subprocess would be needed to really kill it.
+fn pdf_text(path: &Path) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(pdf_text_inner(&path));
+    });
+    rx.recv_timeout(PDF_TIMEOUT).ok().flatten()
+}
+
+/// pdf-extract first (best font handling); if it fails, lopdf on the first 2 pages.
+fn pdf_text_inner(path: &Path) -> Option<String> {
+    let non_empty = |t: &String| !t.trim().is_empty();
+    quiet_catch(|| pdf_extract::extract_text(path).ok())
+        .filter(non_empty)
+        .or_else(|| {
+            quiet_catch(|| {
+                let doc = lopdf::Document::load(path).ok()?;
+                let pages: Vec<u32> = doc.get_pages().keys().copied().take(2).collect();
+                doc.extract_text(&pages).ok()
+            })
+        })
+        .filter(non_empty)
+}
+
+/// Subject + body words of an email. Headers other than Subject, base64 lines (attachments,
+/// encoded parts) and HTML tags are dropped.
+// ponytail: no MIME decoding; base64-only bodies and =?utf-8?...?= subjects yield little text.
+// Add a mail-parser crate if real mailboxes group badly.
+fn eml_text(raw: &str) -> String {
+    let (head, body) = raw.split_once("\r\n\r\n").or_else(|| raw.split_once("\n\n")).unwrap_or((raw, ""));
+    let subject = head.lines().find_map(|l| l.strip_prefix("Subject:")).unwrap_or("");
+    let mut out = String::from(subject);
+    for line in body.lines() {
+        let l = line.trim();
+        let skip = l.starts_with("--") || l.contains(": ") && l.split(':').next().is_some_and(|h| !h.contains(' '))
+            || (l.len() > 40 && !l.contains(' '));
+        if skip {
+            continue;
+        }
+        let mut in_tag = false;
+        out.push(' ');
+        out.extend(l.chars().filter(|&c| {
+            in_tag = (in_tag || c == '<') && c != '>';
+            !in_tag && c != '>'
+        }));
+    }
+    out
+}
+
+fn extract_text(path: &Path, ext: &str, size: u64) -> Option<String> {
+    let text = match ext {
+        "pdf" if size <= MAX_PDF_BYTES => pdf_text(path)?,
+        "docx" => zip_xml_text(path, |n| n == "word/document.xml", "/w:p")?,
+        "xlsx" => zip_xml_text(path, |n| n == "xl/sharedStrings.xml", "/si")?,
+        "pptx" => zip_xml_text(path, |n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"), "/a:p")?,
+        "odt" | "ods" | "odp" => zip_xml_text(path, |n| n == "content.xml", "/text:p")?,
+        "epub" => zip_xml_text(path, |n| n.ends_with(".xhtml") || n.ends_with(".html"), "/p")?,
+        "eml" => {
+            let mut buf = Vec::new();
+            fs::File::open(path).ok()?.take(65_536).read_to_end(&mut buf).ok()?;
+            eml_text(&String::from_utf8_lossy(&buf))
+        }
+        "txt" | "md" | "csv" | "tex" | "rtf" => {
+            let mut buf = Vec::new();
+            fs::File::open(path).ok()?.take(16_384).read_to_end(&mut buf).ok()?;
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+        _ => return None,
+    };
+    Some(text.chars().take(MAX_TEXT_CHARS).collect())
+}
+
+fn exif_year(path: &Path) -> Option<i64> {
+    let f = fs::File::open(path).ok()?;
+    let ex = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(f)).ok()?;
+    let field = ex.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)?;
+    match &field.value {
+        exif::Value::Ascii(v) => std::str::from_utf8(v.first()?.get(..4)?).ok()?.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Unix seconds -> calendar year (Howard Hinnant's civil_from_days).
+fn year_from_unix(secs: i64) -> i64 {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    yoe + era * 400 + i64::from(mp >= 10) // months Jan/Feb belong to the next civil year
+}
+
+fn skipped(name: &std::ffi::OsStr) -> bool {
+    let n = name.to_string_lossy();
+    n.starts_with('.') || matches!(&*n, "node_modules" | "target" | "__pycache__")
+}
+
+/// Progress callback: (stage, done, total). total = 0 means "unknown yet".
+/// Called for every item; the caller throttles (see main.rs).
+pub type Progress<'a> = &'a dyn Fn(&'static str, usize, usize);
+pub const CANCELLED: &str = "cancelled";
+
+/// What scanning a file costs to compute (EXIF year, content words), keyed by
+/// "name|size|mtime" so it survives the file being moved by an apply.
+// ponytail: whole cache is one JSON file rewritten per scan (~3 KB per text file). Move to SQLite
+// if folders with 100k+ documents make it slow.
+#[derive(Serialize, Deserialize, Default)]
+struct Cache {
+    version: u32,
+    files: HashMap<String, (Option<i64>, Vec<String>)>,
+}
+
+fn load_cache(root: &Path) -> Cache {
+    fs::read(root.join(CACHE_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Cache>(&b).ok())
+        .filter(|c| c.version == CACHE_VERSION)
+        .unwrap_or_default()
+}
+
+fn scan(root: &Path, progress: Progress, cancel: &AtomicBool) -> Result<Vec<FileInfo>, String> {
+    // Pass 1: list files (cheap) so pass 2 can report a real percentage.
+    let mut entries = Vec::new();
+    let walker = WalkDir::new(root).into_iter().filter_entry(|e| e.depth() == 0 || !skipped(e.file_name()));
+    for e in walker.flatten() {
+        if cancel.load(Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        if e.file_type().is_file() {
+            entries.push(e); // symlinks and dirs are left alone
+            progress("counting", entries.len(), 0);
+        }
+    }
+    // Pass 2: read names, dates and contents (slow part: PDFs, DOCX).
+    let total = entries.len();
+    let mut files = Vec::with_capacity(total);
+    let mut old = load_cache(root);
+    let loaded = old.files.len();
+    let mut fresh = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    let mut misses = 0;
+    for (i, e) in entries.iter().enumerate() {
+        if cancel.load(Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        progress("reading", i, total);
+        let path = e.path();
+        // Non-UTF-8 names are skipped: they could not round-trip through the UI safely.
+        let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else { continue };
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let meta = e.metadata().ok();
+        let size = meta.as_ref().map_or(0, |m| m.len());
+        let fam = family(&ext);
+        let mtime = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        let mtime_year = mtime.map(|d| year_from_unix(d.as_secs() as i64));
+        let key = mtime.map(|d| format!("{}|{size}|{}", e.file_name().to_string_lossy(), d.as_nanos()));
+        let (exif, content) = match key.as_ref().and_then(|k| old.files.remove(k)) {
+            Some(hit) => hit,
+            None => {
+                misses += 1;
+                let exif = if fam == "Images" { exif_year(path) } else { None };
+                (exif, extract_text(path, &ext, size).map(|t| content_tokens(&t)).unwrap_or_default())
+            }
+        };
+        if let Some(k) = key {
+            fresh.files.insert(k, (exif, content.clone()));
+        }
+        let year = exif.or(mtime_year);
+        files.push(FileInfo {
+            rel: rel.to_string(),
+            parent: Path::new(rel).parent().and_then(Path::to_str).unwrap_or("").to_string(),
+            family: fam,
+            year,
+            name_tokens: name_tokens(stem),
+            content_tokens: content,
+        });
+    }
+    // Rewrite only if something changed. A read-only folder just means no cache.
+    if misses > 0 || fresh.files.len() != loaded {
+        let _ = fs::write(root.join(CACHE_FILE), serde_json::to_vec(&fresh).unwrap());
+    }
+    progress("reading", total, total);
+    Ok(files)
+}
+
+// ---------- vectors & clustering ----------
+
+/// Sparse vector sorted by term id, L2-normalised.
+type Vector = Vec<(u32, f32)>;
+
+/// TF-IDF over all docs. Terms in a single doc are dropped: they can't make two files similar.
+fn vectorize(docs: &[&Vec<String>]) -> (Vec<Vector>, Vec<String>) {
+    let mut ids: HashMap<&str, u32> = HashMap::new();
+    let mut vocab: Vec<String> = Vec::new();
+    let mut df: Vec<u32> = Vec::new();
+    for d in docs {
+        // first-seen order (not HashSet order) so ids, and label word order on ties, are stable
+        let mut seen = HashSet::new();
+        for t in d.iter().map(String::as_str).filter(|t| seen.insert(*t)) {
+            let id = *ids.entry(t).or_insert_with(|| {
+                vocab.push(t.to_string());
+                df.push(0);
+                (vocab.len() - 1) as u32
+            });
+            df[id as usize] += 1;
+        }
+    }
+    let n = docs.len() as f32;
+    let vecs = docs
+        .iter()
+        .map(|d| {
+            let mut counts: HashMap<u32, f32> = HashMap::new();
+            for t in d.iter() {
+                *counts.entry(ids[t.as_str()]).or_default() += 1.0;
+            }
+            let mut v: Vector = counts
+                .into_iter()
+                .filter(|(id, _)| df[*id as usize] >= 2)
+                .map(|(id, c)| (id, (1.0 + c.ln()) * (((n + 1.0) / (df[id as usize] as f32 + 1.0)).ln() + 1.0)))
+                .collect();
+            v.sort_unstable_by_key(|(id, _)| *id);
+            let norm = v.iter().map(|(_, w)| w * w).sum::<f32>().sqrt();
+            v.iter_mut().for_each(|(_, w)| *w /= norm);
+            v
+        })
+        .collect();
+    (vecs, vocab)
+}
+
+fn cosine(a: &Vector, b: &Vector) -> f32 {
+    let (mut i, mut j, mut s) = (0, 0, 0.0);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                s += a[i].1 * b[j].1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    s
+}
+
+struct Model {
+    name: Vec<Vector>,
+    content: Vec<Vector>,
+    name_vocab: Vec<String>,
+    content_vocab: Vec<String>,
+}
+
+impl Model {
+    /// Blend of name and content similarity; uses whichever signals both files have.
+    fn sim(&self, a: usize, b: usize) -> f32 {
+        let has = |v: &Vec<Vector>| !v[a].is_empty() && !v[b].is_empty();
+        match (has(&self.name), has(&self.content)) {
+            (true, true) => 0.5 * (cosine(&self.name[a], &self.name[b]) + cosine(&self.content[a], &self.content[b])),
+            (true, false) => cosine(&self.name[a], &self.name[b]),
+            (false, true) => cosine(&self.content[a], &self.content[b]),
+            (false, false) => 0.0,
+        }
+    }
+
+    fn label(&self, members: &[usize]) -> String {
+        let top = |vecs: &Vec<Vector>, vocab: &Vec<String>| {
+            let mut w: HashMap<u32, f32> = HashMap::new();
+            for &m in members {
+                for &(id, x) in &vecs[m] {
+                    *w.entry(id).or_default() += x;
+                }
+            }
+            let mut terms: Vec<_> = w.into_iter().collect();
+            terms.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            terms.iter().take(3).map(|(id, _)| title(&vocab[*id as usize])).collect::<Vec<_>>().join(" ")
+        };
+        let l = top(&self.name, &self.name_vocab);
+        if l.is_empty() { top(&self.content, &self.content_vocab) } else { l }
+    }
+}
+
+fn title(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Average-linkage hierarchical clustering, cut where similarity drops below `min_sim`.
+/// `rows_done(i)` reports progress through the pairwise matrix (the slow part).
+fn cluster(idx: &[usize], model: &Model, min_sim: f32, rows_done: &dyn Fn(usize), cancel: &AtomicBool) -> Result<Vec<Vec<usize>>, String> {
+    let n = idx.len();
+    if n < 2 {
+        return Ok(idx.iter().map(|&i| vec![i]).collect());
+    }
+    let mut cond = Vec::with_capacity(n * (n - 1) / 2);
+    for i in 0..n {
+        if cancel.load(Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        rows_done(i);
+        for j in i + 1..n {
+            cond.push(1.0 - model.sim(idx[i], idx[j]));
+        }
+    }
+    let dendro = kodama::linkage(&mut cond, n, kodama::Method::Average);
+    let mut parent: Vec<usize> = (0..2 * n - 1).collect();
+    for (s, step) in dendro.steps().iter().enumerate() {
+        if step.dissimilarity <= 1.0 - min_sim {
+            parent[step.cluster1] = n + s;
+            parent[step.cluster2] = n + s;
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (leaf, &file) in idx.iter().enumerate() {
+        let mut r = leaf;
+        while parent[r] != r {
+            r = parent[r];
+        }
+        groups.entry(r).or_default().push(file);
+    }
+    Ok(groups.into_values().collect())
+}
+
+fn avg_sim(members: &[usize], model: &Model) -> f32 {
+    let m = &members[..members.len().min(50)];
+    let (mut s, mut k) = (0.0, 0);
+    for i in 0..m.len() {
+        for j in i + 1..m.len() {
+            s += model.sim(m[i], m[j]);
+            k += 1;
+        }
+    }
+    if k == 0 { 0.0 } else { s / k as f32 }
+}
+
+// ---------- proposals ----------
+
+pub fn analyze(root: &Path, min_sim: f32, singletons: bool, progress: Progress, cancel: &AtomicBool) -> Result<Vec<Group>, String> {
+    if !root.is_dir() {
+        return Err(format!("{} is not a folder", root.display()));
+    }
+    let files = scan(root, progress, cancel)?;
+    progress("grouping", 0, files.len());
+    let names: Vec<_> = files.iter().map(|f| &f.name_tokens).collect();
+    let contents: Vec<_> = files.iter().map(|f| &f.content_tokens).collect();
+    let (name, name_vocab) = vectorize(&names);
+    let (content, content_vocab) = vectorize(&contents);
+    let model = Model { name, content, name_vocab, content_vocab };
+
+    let mut by_family: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut dir_total: HashMap<&str, usize> = HashMap::new();
+    for (i, f) in files.iter().enumerate() {
+        by_family.entry(f.family).or_default().push(i);
+        *dir_total.entry(&f.parent).or_default() += 1;
+    }
+
+    let mut groups = Vec::new();
+    let mut loose: BTreeMap<&str, Vec<FileMove>> = BTreeMap::new();
+    let mut grouped = 0; // files of already-finished families, for the progress bar
+    for (fam, idx) in by_family {
+        // ponytail: progress counts matrix rows, and later rows are cheaper, so the bar speeds up
+        // towards the end of each family. Count pairs instead if that bothers anyone.
+        let clusters = if idx.len() <= MAX_CLUSTER_FAMILY {
+            cluster(&idx, &model, min_sim, &|i| progress("grouping", grouped + i, files.len()), cancel)?
+        } else {
+            let mut sig: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for &i in &idx {
+                let mut t = files[i].name_tokens.clone();
+                t.sort();
+                // empty signature -> unique key, so nameless files stay singletons
+                let key = if t.is_empty() { format!("\0{i}") } else { t.join(" ") };
+                sig.entry(key).or_default().push(i);
+            }
+            sig.into_values().collect()
+        };
+        for members in clusters {
+            if members.len() == 1 {
+                let f = &files[members[0]];
+                if singletons && f.parent.is_empty() && fam != "Other" {
+                    loose.entry(fam).or_default().push(FileMove { src: f.rel.clone(), sub: String::new() });
+                }
+                continue;
+            }
+            if let Some(g) = propose(&members, &files, &dir_total, &model, fam) {
+                groups.push(g);
+            }
+        }
+        grouped += idx.len();
+        progress("grouping", grouped, files.len());
+    }
+    for (fam, mv) in loose {
+        groups.push(Group {
+            label: fam.to_string(),
+            kind: "type".into(),
+            target: fam.to_string(),
+            reason: format!("{} loose file(s) in the top folder with nothing similar, grouped by type", mv.len()),
+            score: 0.0,
+            family: fam.to_string(),
+            files: mv,
+            already: Vec::new(),
+        });
+    }
+    let rank = |k: &str| match k { "existing" => 0, "new" => 1, _ => 2 };
+    groups.sort_by(|a, b| rank(&a.kind).cmp(&rank(&b.kind)).then(b.score.total_cmp(&a.score)));
+    Ok(groups)
+}
+
+/// Deepest folder containing all given folders ("" = root).
+fn common_ancestor<'a>(dirs: impl Iterator<Item = &'a str>) -> String {
+    let mut common: Option<Vec<&str>> = None;
+    for d in dirs {
+        let parts: Vec<&str> = d.split('/').filter(|s| !s.is_empty()).collect();
+        common = Some(match common {
+            None => parts,
+            Some(c) => c.iter().zip(&parts).take_while(|(a, b)| a == b).map(|(a, _)| *a).collect(),
+        });
+    }
+    common.unwrap_or_default().join("/")
+}
+
+fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usize>, model: &Model, fam: &str) -> Option<Group> {
+    let len = members.len();
+    let mut per_dir: BTreeMap<&str, usize> = BTreeMap::new();
+    for &m in members {
+        *per_dir.entry(&files[m].parent).or_default() += 1;
+    }
+    // Most populated folder; BTreeMap order makes ties deterministic.
+    let (home, count) = per_dir.iter().fold(("", 0), |best, (d, c)| if *c > best.1 { (*d, *c) } else { best });
+    let label = model.label(members);
+    let score = avg_sim(members, model);
+
+    // Home = a folder (not the root) holding most of the group, where the group is also a big
+    // share of the folder. A messy Downloads with 2 related files out of 300 is not their home.
+    // ponytail: 1/2 and 1/3 are heuristics; expose as settings if users disagree with the results.
+    if !home.is_empty() && count >= 2 && 2 * count >= len && 3 * count >= dir_total[home] {
+        let mv: Vec<FileMove> = members
+            .iter()
+            .filter(|&&m| files[m].parent != home)
+            .map(|&m| FileMove { src: files[m].rel.clone(), sub: String::new() })
+            .collect();
+        if mv.is_empty() {
+            return None; // already organised
+        }
+        return Some(Group {
+            label,
+            kind: "existing".into(),
+            target: home.to_string(),
+            reason: format!("{count} of {len} similar files are already in {home}"),
+            score,
+            family: fam.to_string(),
+            files: mv,
+            already: members.iter().filter(|&&m| files[m].parent == home).take(12).map(|&m| files[m].rel.clone()).collect(),
+        });
+    }
+
+    let name = if label.is_empty() { fam.to_string() } else { label.clone() };
+    let base = common_ancestor(per_dir.keys().copied());
+    let target = if base.is_empty() { name } else { format!("{base}/{name}") };
+    let years: HashSet<i64> = members.iter().filter_map(|&m| files[m].year).collect();
+    let by_year = len >= YEAR_SPLIT_MIN && years.len() > 1;
+    let mv: Vec<FileMove> = members
+        .iter()
+        .map(|&m| {
+            let sub = match files[m].year {
+                Some(y) if by_year => y.to_string(),
+                _ => String::new(),
+            };
+            FileMove { src: files[m].rel.clone(), sub }
+        })
+        .filter(|f| {
+            let dest = if f.sub.is_empty() { target.clone() } else { format!("{target}/{}", f.sub) };
+            Path::new(&f.src).parent() != Some(Path::new(&dest))
+        })
+        .collect();
+    if mv.is_empty() {
+        return None;
+    }
+    let mut reason = if per_dir.len() == 1 {
+        format!("{len} similar files mixed with unrelated ones, gathering into their own folder")
+    } else {
+        format!("{len} similar files spread over {} folders", per_dir.len())
+    };
+    if by_year {
+        reason += ", split by year";
+    }
+    Some(Group { label, kind: "new".into(), target, reason, score, family: fam.to_string(), files: mv, already: Vec::new() })
+}
+
+// ---------- apply / undo ----------
+
+/// Relative path that cannot escape the root (no `..`, no absolute paths). Empty allowed only if `allow_empty`.
+fn safe_rel(s: &str, allow_empty: bool) -> Result<PathBuf, String> {
+    let p = PathBuf::from(s.trim());
+    if !p.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(format!("unsafe path '{s}'"));
+    }
+    if p.as_os_str().is_empty() && !allow_empty {
+        return Err("empty path".into());
+    }
+    Ok(p)
+}
+
+fn rel_str(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned()
+}
+
+/// First free name in `dir`: "a.pdf", "a (1).pdf", "a (2).pdf"...
+// ponytail: exists-check then rename has a tiny race window if another program creates the same
+// name in between; acceptable for an interactive desktop tool.
+fn free_name(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let first = dir.join(name);
+    if first.symlink_metadata().is_err() {
+        return first;
+    }
+    let p = Path::new(name);
+    let stem = p.file_stem().unwrap_or(name).to_string_lossy();
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (1..)
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .find(|c| c.symlink_metadata().is_err())
+        .unwrap()
+}
+
+/// Rename; across filesystems fall back to copy + verify size + remove original.
+fn move_file(src: &Path, dst: &Path) -> Result<(), String> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+            let copied = fs::copy(src, dst).map_err(|e| e.to_string());
+            let src_len = fs::metadata(src).map(|m| m.len()).ok();
+            if copied.is_err() || copied.as_ref().ok() != src_len.as_ref() {
+                let _ = fs::remove_file(dst); // remove only our partial copy; original untouched
+                return Err(copied.err().unwrap_or_else(|| "copy size mismatch".into()));
+            }
+            fs::remove_file(src).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Send files to the system Trash (recoverable from there, not via the app's undo).
+fn trash_files(root: &Path, rels: &[String], progress: Progress, cancel: &AtomicBool, errors: &mut Vec<String>) -> (usize, bool) {
+    let mut trashed = 0;
+    for (i, rel) in rels.iter().enumerate() {
+        if cancel.load(Relaxed) {
+            return (trashed, true);
+        }
+        progress("trashing", i, rels.len());
+        let r = safe_rel(rel, false).and_then(|p| {
+            let path = root.join(p);
+            if !path.symlink_metadata().map(|m| m.is_file()).unwrap_or(false) {
+                return Err("file no longer exists".into());
+            }
+            trash::delete(&path).map_err(|e| e.to_string())
+        });
+        match r {
+            Ok(()) => trashed += 1,
+            Err(e) => errors.push(format!("{rel}: could not move to Trash: {e}")),
+        }
+    }
+    (trashed, false)
+}
+
+/// Trash first, then move. Cancelling stops before the next file; moves done so far are kept
+/// and logged for undo.
+pub fn apply(root: &Path, moves: &[MoveReq], trash: &[String], progress: Progress, cancel: &AtomicBool) -> ApplyResult {
+    let mut log = UndoLog::default();
+    let mut errors = Vec::new();
+    let (trashed, mut cancelled) = trash_files(root, trash, progress, cancel, &mut errors);
+    for (i, m) in moves.iter().enumerate() {
+        if cancel.load(Relaxed) {
+            cancelled = true;
+            break;
+        }
+        progress("moving", i, moves.len());
+        let r = (|| -> Result<(), String> {
+            let src_rel = safe_rel(&m.src, false)?;
+            let dir_rel = safe_rel(&m.dir, true)?;
+            let src = root.join(&src_rel);
+            if !src.symlink_metadata().map(|md| md.is_file()).unwrap_or(false) {
+                return Err("file no longer exists".into());
+            }
+            let dir = root.join(&dir_rel);
+            if src.parent() == Some(dir.as_path()) {
+                return Ok(());
+            }
+            let mut cur = PathBuf::new();
+            for c in dir_rel.components() {
+                cur.push(c);
+                let p = root.join(&cur);
+                match p.symlink_metadata() {
+                    Ok(md) if md.is_dir() => {}
+                    Ok(_) => return Err(format!("'{}' exists and is not a folder", cur.display())),
+                    Err(_) => {
+                        fs::create_dir(&p).map_err(|e| e.to_string())?;
+                        log.created_dirs.push(cur.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            let dst = free_name(&dir, src_rel.file_name().unwrap());
+            move_file(&src, &dst)?;
+            log.moves.push((src_rel.to_string_lossy().into_owned(), rel_str(root, &dst)));
+            Ok(())
+        })();
+        if let Err(e) = r {
+            errors.push(format!("{}: {e}", m.src));
+        }
+    }
+    if !log.moves.is_empty() || !log.created_dirs.is_empty() {
+        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let path = root.join(format!("{UNDO_PREFIX}{ms}.json"));
+        if let Err(e) = fs::write(&path, serde_json::to_vec_pretty(&log).unwrap()) {
+            errors.push(format!("could not write undo log: {e}"));
+        }
+    }
+    ApplyResult { moved: log.moves.len(), trashed, errors, cancelled }
+}
+
+pub fn latest_undo_log(root: &Path) -> Option<PathBuf> {
+    fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(UNDO_PREFIX))
+        .map(|e| e.path())
+        .max()
+}
+
+/// Reverse an apply. Failed moves, and those skipped after a cancel, stay in the log so undo can
+/// be run again to finish.
+pub fn undo(root: &Path, log_path: &Path, progress: Progress, cancel: &AtomicBool) -> Result<ApplyResult, String> {
+    let log: UndoLog = serde_json::from_slice(&fs::read(log_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let mut left = UndoLog { moves: Vec::new(), created_dirs: log.created_dirs.clone() };
+    let (mut moved, mut errors, mut cancelled) = (0, Vec::new(), false);
+    for (i, (src, dst)) in log.moves.iter().rev().enumerate() {
+        cancelled |= cancel.load(Relaxed);
+        if cancelled {
+            left.moves.push((src.clone(), dst.clone()));
+            continue;
+        }
+        progress("restoring", i, log.moves.len());
+        let r = (|| -> Result<(), String> {
+            let (s, d) = (root.join(safe_rel(src, false)?), root.join(safe_rel(dst, false)?));
+            if s.symlink_metadata().is_ok() {
+                return Err("original location is occupied by another file".into());
+            }
+            if !d.is_file() {
+                return Err("moved file is missing".into());
+            }
+            if let Some(p) = s.parent() {
+                fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            move_file(&d, &s)
+        })();
+        match r {
+            Ok(()) => moved += 1,
+            Err(e) => {
+                errors.push(format!("{dst} -> {src}: {e}"));
+                left.moves.push((src.clone(), dst.clone()));
+            }
+        }
+    }
+    // Only folders this app created, deepest first, and only if empty (remove_dir fails otherwise).
+    for d in log.created_dirs.iter().rev() {
+        if let Ok(p) = safe_rel(d, false) {
+            let _ = fs::remove_dir(root.join(p));
+        }
+    }
+    if left.moves.is_empty() {
+        fs::remove_file(log_path).map_err(|e| e.to_string())?;
+    } else {
+        left.moves.reverse();
+        fs::write(log_path, serde_json::to_vec_pretty(&left).unwrap()).map_err(|e| e.to_string())?;
+    }
+    Ok(ApplyResult { moved, trashed: 0, errors, cancelled })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(root: &Path) -> Vec<String> {
+        let mut v: Vec<String> = WalkDir::new(root)
+            .min_depth(1)
+            .into_iter()
+            .flatten()
+            .map(|e| rel_str(root, e.path()))
+            .filter(|p| p != CACHE_FILE)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn tokens_and_years() {
+        assert_eq!(name_tokens("Invoice_Enel_2024_03-final"), ["invoice", "enel"]);
+        assert_eq!(name_tokens("myTaxReturn2023 copy"), ["my", "tax", "return"]);
+        assert_eq!(name_tokens("IMG_1234"), Vec::<String>::new());
+        assert_eq!(year_from_unix(0), 1970);
+        assert_eq!(year_from_unix(1_704_067_199), 2023); // 2023-12-31 23:59:59
+        assert_eq!(year_from_unix(1_704_067_200), 2024); // 2024-01-01
+    }
+
+    #[test]
+    fn parser_panics_are_contained() {
+        assert_eq!(quiet_catch::<()>(|| panic!("bad font")), None);
+        assert_eq!(quiet_catch(|| Some(1)), Some(1));
+        assert!(!QUIET_PANICS.with(|q| q.get()), "quiet mode must be reset after a panic");
+        let junk = std::env::temp_dir().join(format!("organize-junk-{}.pdf", std::process::id()));
+        fs::write(&junk, b"%PDF-1.4 not really a pdf").unwrap();
+        assert_eq!(pdf_text(&junk), None);
+        fs::remove_file(junk).unwrap();
+    }
+
+    /// Touches the real system Trash, so not run by default: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn trash_really_moves_to_trash() {
+        let dir = std::env::current_dir().unwrap().join("target/trash-test");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("organize-trash-test.txt"), "x").unwrap();
+        let r = apply(&dir, &[], &["organize-trash-test.txt".into()], &|_, _, _| {}, &AtomicBool::new(false));
+        assert_eq!(r.trashed, 1, "{:?}", r.errors);
+        assert!(!dir.join("organize-trash-test.txt").exists());
+    }
+
+    #[test]
+    fn office_zip_text() {
+        use std::io::Write;
+        let p = std::env::temp_dir().join(format!("organize-zip-{}.pptx", std::process::id()));
+        let mut w = zip::ZipWriter::new(fs::File::create(&p).unwrap());
+        let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, body) in [
+            ("ppt/slides/slide1.xml", "<p:sld><a:p><a:t>Quarterly</a:t></a:p><a:p><a:t>budget</a:t></a:p></p:sld>"),
+            ("ppt/slides/slide2.xml", "<a:p><a:t>forecast</a:t></a:p>"),
+            ("ppt/notesSlides/notesSlide1.xml", "<a:t>ignored</a:t>"),
+        ] {
+            w.start_file(name, opt).unwrap();
+            w.write_all(body.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        let t = extract_text(&p, "pptx", 0).unwrap();
+        assert_eq!(t.split_whitespace().collect::<Vec<_>>(), ["Quarterly", "budget", "forecast"]);
+        assert_eq!(extract_text(&p, "xlsx", 0), None, "no sharedStrings entry -> no text");
+        fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn eml_words() {
+        let mail = "From: a@b.c\r\nSubject: Enel invoice March\r\nContent-Type: multipart/alternative\r\n\r\n\
+            --xyz\r\nContent-Type: text/html\r\n\r\n<p>Your <b>electricity</b> bill</p>\r\n\
+            --xyz\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQKJcfsj6IKNSAwIG9iago8PC9MZW5ndGggNiAwIFI+Pg==\r\n--xyz--\r\n";
+        let words: Vec<_> = eml_text(mail).split_whitespace().map(str::to_owned).collect();
+        assert_eq!(words, ["Enel", "invoice", "March", "Your", "electricity", "bill"]);
+    }
+
+    #[test]
+    fn scan_cache_hits_and_invalidates() {
+        let root = std::env::temp_dir().join(format!("organize-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/notes.txt"), "shopping list milk").unwrap();
+        let go = AtomicBool::new(false);
+        let words = |r: &Path| scan(r, &|_, _, _| {}, &go).unwrap()[0].content_tokens.clone();
+        assert_eq!(words(&root), ["shopping", "list", "milk"]);
+
+        // Plant a marker in the cache: a second scan must use it instead of re-reading.
+        let mut c = load_cache(&root);
+        assert_eq!(c.files.len(), 1);
+        c.files.values_mut().for_each(|v| v.1 = vec!["cached".into()]);
+        fs::write(root.join(CACHE_FILE), serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(words(&root), ["cached"]);
+
+        // Moving the file keeps the hit (same name, size, mtime); changing its size re-reads it.
+        fs::rename(root.join("a/notes.txt"), root.join("notes.txt")).unwrap();
+        assert_eq!(words(&root), ["cached"]);
+        fs::write(root.join("notes.txt"), "shopping list milk eggs").unwrap();
+        assert_eq!(words(&root), ["shopping", "list", "milk", "eggs"]);
+        assert_eq!(load_cache(&root).files.len(), 1, "stale entries are dropped");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn safe_paths() {
+        assert!(safe_rel("../etc", true).is_err());
+        assert!(safe_rel("/etc", true).is_err());
+        assert!(safe_rel("", false).is_err());
+        assert!(safe_rel("Docs/Invoices/", true).is_ok());
+    }
+
+    #[test]
+    fn plan_apply_undo_roundtrip() {
+        let root = std::env::temp_dir().join(format!("organize-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (p, body) in [
+            ("Docs/Invoices/Invoice_Enel_2023_11.pdf", "x"),
+            ("Docs/Invoices/Invoice_Enel_2023_12.pdf", "x"),
+            ("Docs/Invoices/Invoice_Enel_2024_02.pdf", "x"),
+            ("Downloads/Invoice_Enel_2024_01.pdf", "x"),
+            ("Downloads/holiday_rome_1.jpg", "x"),
+            ("Downloads/holiday_rome_2.jpg", "x"),
+            // unrelated clutter: makes Downloads not a "home" for the rome photos
+            ("Downloads/setup_tool.zip", "x"),
+            ("Downloads/budget.xlsx", "x"),
+            ("Downloads/song.mp3", "x"),
+            ("Downloads/clip.mp4", "x"),
+            ("Downloads/readme.md", "x"),
+            ("notes.txt", "shopping list milk eggs"),
+        ] {
+            let f = root.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, body).unwrap();
+        }
+        let before = tree(&root);
+
+        let go = AtomicBool::new(false);
+        let last = std::cell::RefCell::new(Vec::new());
+        let groups = analyze(&root, 0.5, true, &|s, d, t| last.borrow_mut().push((s, d, t)), &go).unwrap();
+        let seen = last.borrow();
+        let n = before.iter().filter(|p| root.join(p).is_file()).count();
+        assert!(seen.contains(&("counting", n, 0)));
+        assert!(seen.contains(&("reading", n, n)));
+        assert_eq!(seen.last(), Some(&("grouping", n, n)));
+        assert!(seen.iter().all(|&(_, d, t)| t == 0 || d <= t), "done never exceeds total");
+        // cancelling stops the scan with a recognisable error
+        assert_eq!(analyze(&root, 0.5, true, &|_, _, _| {}, &AtomicBool::new(true)).unwrap_err(), CANCELLED);
+        let find = |k: &str, t: &str| groups.iter().find(|g| g.kind == k && g.target == t).unwrap_or_else(|| panic!("no {k} group {t}: {groups:#?}"));
+        let inv = find("existing", "Docs/Invoices");
+        assert_eq!(inv.files.iter().map(|f| f.src.as_str()).collect::<Vec<_>>(), ["Downloads/Invoice_Enel_2024_01.pdf"]);
+        assert_eq!(inv.already.len(), 3);
+        let rome = find("new", "Downloads/Holiday Rome");
+        assert_eq!(rome.files.len(), 2);
+        let docs = find("type", "Documents");
+        assert_eq!(docs.files[0].src, "notes.txt");
+
+        // Apply everything, plus a hostile request that must be rejected.
+        let mut moves: Vec<MoveReq> = groups
+            .iter()
+            .flat_map(|g| g.files.iter().map(move |f| MoveReq { src: f.src.clone(), dir: g.target.clone() }))
+            .collect();
+        moves.push(MoveReq { src: "notes.txt".into(), dir: "../escape".into() });
+        // unsafe/missing trash requests are refused without touching anything
+        let bad = apply(&root, &[], &["../x".into(), "missing.txt".into()], &|_, _, _| {}, &go);
+        assert_eq!((bad.trashed, bad.errors.len()), (0, 2));
+        let res = apply(&root, &moves, &[], &|_, _, _| {}, &go);
+        assert_eq!(res.moved, 4, "{:?}", res.errors);
+        assert_eq!(res.errors.len(), 1);
+        assert!(root.join("Docs/Invoices/Invoice_Enel_2024_01.pdf").is_file());
+        assert!(root.join("Downloads/Holiday Rome/holiday_rome_2.jpg").is_file());
+        assert!(root.join("Documents/notes.txt").is_file());
+        assert!(!root.parent().unwrap().join("escape").exists());
+
+        let log = latest_undo_log(&root).unwrap();
+        // a cancelled undo restores nothing and keeps the whole log for a later retry
+        let res = undo(&root, &log, &|_, _, _| {}, &AtomicBool::new(true)).unwrap();
+        assert!(res.cancelled && res.moved == 0);
+        let res = undo(&root, &log, &|_, _, _| {}, &go).unwrap();
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        assert_eq!(tree(&root), before, "undo must restore the exact tree");
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

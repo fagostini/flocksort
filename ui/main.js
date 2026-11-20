@@ -1,0 +1,570 @@
+// File names are untrusted: always textContent / properties, never innerHTML.
+const { invoke, convertFileSrc } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+const $ = (id) => document.getElementById(id);
+
+// Formats the webview can display. HEIC/RAW etc. fall back to an extension badge.
+const IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "avif"]);
+// Small stroke icon set (24×24). Constant strings only, so innerHTML here is safe.
+const ICONS = {
+  logo: '<path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/><path d="m3 17.5 9 5 9-5" opacity=".5"/>',
+  folder: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/>',
+  existing: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/><path d="M8 13h7m-2.5-2.5L15 13l-2.5 2.5"/>',
+  new: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/><path d="M12 10v6m-3-3h6"/>',
+  type: '<rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/>',
+  undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
+  trash: '<path d="M4 7h16M10 11v6m4-6v6M9 7V4.5h6V7M6 7l1 12.5h10L18 7"/>',
+  image: '<rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="m4 17 5-4.5 4 3.5 3-2.5 4 3.5"/>',
+  arrow: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
+  chevron: '<path d="m6 9 6 6 6-6"/>',
+  left: '<path d="m15 6-6 6 6 6"/>',
+  right: '<path d="m9 6 6 6-6 6"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  sparkle: '<path d="M12 3.5 13.9 9l5.6 2-5.6 2L12 18.5 10.1 13l-5.6-2 5.6-2Z"/>',
+};
+function icon(name, cls = "") {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("viewBox", "0 0 24 24");
+  s.setAttribute("class", `icon ${cls}`);
+  s.setAttribute("aria-hidden", "true");
+  s.innerHTML = ICONS[name];
+  return s;
+}
+document.querySelectorAll("[data-icon]").forEach((e) => e.replaceChildren(icon(e.dataset.icon)));
+
+const KIND = {
+  existing: { name: "Join existing folder", tag: "existing folder" },
+  new: { name: "New folder", tag: "new folder" },
+  type: { name: "Sort by type", tag: "type folder" },
+};
+const COLLAPSE_ABOVE = 12; // many groups: start collapsed so the list is scannable
+const FILE_ACTIONS = [["move", "Move"], ["keep", "Keep"], ["trash", "Delete"]];
+const REF_ACTIONS = [["keep", "Keep"], ["trash", "Delete"]];
+
+let root = null;
+// Backend groups + UI state: g.on (group included), g.preview, f.action / ref.action.
+let groups = [];
+let cards = []; // per-card API: { g, setPreview }
+let filter = "";
+let showPreviews = localStorage.getItem("previews") === "1"; // off by default
+
+// Files the user chose to Keep at apply time, per folder: proposed again next scan, but pre-set to Keep.
+// ponytail: localStorage, so it's lost if the folder is renamed or the app's data is cleared.
+const keptKey = () => `kept:${root}`;
+const loadKept = () => new Set(JSON.parse(localStorage.getItem(keptKey()) || "[]"));
+
+// ---------- helpers ----------
+const join = (...p) => p.filter(Boolean).join("/");
+const base = (p) => p.split("/").pop();
+const parent = (p) => p.split("/").slice(0, -1).join("/");
+const ext = (p) => { const n = base(p), i = n.lastIndexOf("."); return i > 0 ? n.slice(i + 1).toLowerCase() : ""; };
+const isImg = (p) => IMG.has(ext(p));
+const assetUrl = (rel) => convertFileSrc(`${root}/${rel}`);
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+const where = (dir) => dir || "top folder";
+
+function el(tag, props = {}, ...kids) {
+  const { attrs, ...rest } = props;
+  const e = Object.assign(document.createElement(tag), rest);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  e.append(...kids.filter((k) => k !== null && k !== undefined));
+  return e;
+}
+
+function setStatus(msg, isError = false) {
+  $("status").textContent = msg;
+  $("status").className = isError ? "error" : "";
+}
+
+/// Image when previews are on, otherwise (and for non-images) an extension badge.
+function thumbContent(rel, preview) {
+  if (preview && isImg(rel)) {
+    const img = el("img", { src: assetUrl(rel), alt: "", loading: "lazy", decoding: "async" });
+    img.onerror = () => img.replaceWith(badge(rel));
+    return img;
+  }
+  return badge(rel);
+}
+const badge = (rel) => el("span", { className: `ext fam-${ext(rel) || "file"}`, textContent: ext(rel) || "file" });
+
+/// Row of mutually exclusive buttons (Move / Keep / Delete).
+function segmented(options, get, set, label) {
+  const btns = options.map(([v, t]) => {
+    const b = el("button", { type: "button", textContent: t, className: `seg-${v}` });
+    b.onclick = () => set(v);
+    return b;
+  });
+  const wrap = el("div", { className: "seg", attrs: { role: "group", "aria-label": label } }, ...btns);
+  wrap.sync = (disabled) => btns.forEach((b, i) => {
+    b.setAttribute("aria-pressed", String(get() === options[i][0]));
+    b.disabled = disabled;
+  });
+  return wrap;
+}
+
+function previewSwitch(id, label) {
+  return el("button", { id, type: "button", className: "switch", attrs: { role: "switch", "aria-label": label } }, el("span", { className: "knob" }));
+}
+
+// ---------- progress ----------
+const STAGE = {
+  counting: "Counting files", reading: "Reading files", grouping: "Grouping similar files",
+  trashing: "Moving files to Trash", moving: "Moving files", restoring: "Restoring files",
+};
+const FIRST = { analyze: "counting", apply: "moving", undo: "restoring" };
+const ORDER = ["counting", "reading", "grouping"];
+let busyTimer;
+
+/// job: "analyze" | "apply" | "undo". The panel shows only if the job takes > 0.4 s, so fast jobs don't flash it.
+function busy(job) {
+  clearTimeout(busyTimer);
+  ["analyze", "pick", "apply"].forEach((id) => ($(id).disabled = !!job || (id === "analyze" && !root)));
+  if (!job) {
+    $("busy").hidden = true;
+    return;
+  }
+  $("undo").disabled = true;
+  $("stages").hidden = job !== "analyze";
+  $("cancel").disabled = false;
+  $("cancel").textContent = "Cancel";
+  setProgress({ stage: FIRST[job], done: 0, total: 0 });
+  busyTimer = setTimeout(() => ($("busy").hidden = false), 400);
+}
+
+function setProgress({ stage, done, total }) {
+  const bar = $("bar");
+  const n = (x) => x.toLocaleString();
+  if (total) {
+    bar.max = total;
+    bar.value = done;
+    $("busy-label").textContent = `${STAGE[stage]}: ${n(done)} of ${n(total)}`;
+    $("busy-pct").textContent = `${Math.floor((done * 100) / total)}%`;
+  } else {
+    bar.removeAttribute("value"); // indeterminate while the total is unknown
+    $("busy-label").textContent = done ? `${STAGE[stage]}: ${n(done)} found so far` : `${STAGE[stage]}…`;
+    $("busy-pct").textContent = "";
+  }
+  const at = ORDER.indexOf(stage);
+  document.querySelectorAll("#stages li").forEach((li, i) => {
+    li.className = i < at ? "done" : i === at ? "active" : "";
+  });
+}
+
+listen("progress", (e) => setProgress(e.payload));
+
+$("cancel").onclick = () => {
+  invoke("cancel");
+  $("cancel").disabled = true;
+  $("cancel").textContent = "Stopping…";
+};
+
+// ---------- setup ----------
+$("sim").oninput = () => ($("simval").value = `${Math.round($("sim").value * 100)}%`);
+
+$("pick").onclick = async () => {
+  const p = await invoke("pick_folder");
+  if (!p) return;
+  root = p;
+  $("root-name").textContent = p.split(/[\\/]/).filter(Boolean).pop() || p;
+  $("root-name").classList.remove("muted");
+  $("root").textContent = p;
+  $("root").title = p;
+  busy(null);
+  clearResults();
+  refreshUndo();
+};
+
+async function refreshUndo() {
+  $("undo").disabled = !root || !(await invoke("can_undo", { root }));
+}
+
+function clearResults(message) {
+  groups = [];
+  cards = [];
+  filter = "";
+  $("summary").hidden = true;
+  $("actionbar").hidden = true;
+  $("groups").replaceChildren(...(message ? [message] : []));
+}
+
+$("analyze").onclick = async () => {
+  clearResults();
+  setStatus("");
+  busy("analyze");
+  try {
+    const res = await invoke("analyze", { root, minSim: Number($("sim").value), singletons: $("single").checked });
+    const kept = loadKept();
+    groups = res.map((g) => {
+      const files = g.files.map((f) => ({ ...f, action: kept.has(f.src) ? "keep" : "move" }));
+      const allKept = files.every((f) => f.action === "keep");
+      return {
+        ...g,
+        on: !allKept,
+        preview: showPreviews,
+        collapsed: allKept || res.length > COLLAPSE_ABOVE,
+        files,
+        already: g.already.map((src) => ({ src, action: "keep" })),
+      };
+    });
+    // kept groups last, so new proposals come first
+    groups.sort((a, b) => a.on === b.on ? 0 : a.on ? -1 : 1);
+    if (groups.length) render();
+    const n = groups.reduce((t, g) => t + g.files.filter((f) => kept.has(f.src)).length, 0);
+    if (n) setStatus(`${plural(n, "file")} you kept last time ${n === 1 ? "is" : "are"} set to Keep.`);
+    else clearResults(el("div", { className: "empty" }, el("div", { className: "empty-icon" }, icon("sparkle")),
+      el("p", {}, el("strong", { textContent: "Nothing to reorganise here." })),
+      el("p", { className: "muted", textContent: "Try a looser grouping setting." })));
+  } catch (e) {
+    if (e === "cancelled") setStatus("Scan cancelled. Nothing was changed.");
+    else setStatus(`Analysis failed: ${e}`, true);
+  } finally {
+    busy(null);
+    refreshUndo();
+  }
+};
+
+// ---------- review ----------
+function render() {
+  renderChips();
+  cards = [];
+  $("groups").replaceChildren(...groups.map(renderCard));
+  syncGlobalPreview();
+  $("summary").hidden = false;
+  $("actionbar").hidden = false;
+  updateTotals();
+}
+
+function renderChips() {
+  const count = (k) => groups.filter((g) => !k || g.kind === k).length;
+  const chip = (k, label) => {
+    const n = count(k);
+    if (k && !n) return null;
+    const b = el("button", { className: `chip ${k ? `kind-${k}` : ""}`, attrs: { "aria-pressed": String(filter === k) } },
+      label, el("span", { className: "chip-n", textContent: n }));
+    b.onclick = () => { filter = k; renderChips(); applyFilter(); };
+    return b;
+  };
+  $("chips").replaceChildren(chip("", "All"), ...Object.entries(KIND).map(([k, v]) => chip(k, v.name)));
+}
+
+function applyFilter() {
+  document.querySelectorAll(".card").forEach((c) => (c.hidden = filter !== "" && c.dataset.kind !== filter));
+}
+
+// Global preview switch: sets every card; card switches can then override individually.
+function syncGlobalPreview() {
+  const all = cards.filter((c) => c.hasImages);
+  const on = all.length ? all.every((c) => c.g.preview) : showPreviews;
+  $("previews").setAttribute("aria-checked", String(on));
+}
+$("previews").onclick = () => {
+  showPreviews = $("previews").getAttribute("aria-checked") !== "true";
+  localStorage.setItem("previews", showPreviews ? "1" : "0");
+  cards.forEach((c) => c.setPreview(showPreviews));
+  syncGlobalPreview();
+};
+
+function renderCard(g) {
+  const k = KIND[g.kind];
+  const card = el("article", { className: `card kind-${g.kind}` });
+  card.dataset.kind = g.kind;
+  card.hidden = filter !== "" && g.kind !== filter;
+
+  // header: collapse chevron + what + summary when collapsed + include switch
+  const sw = el("button", { className: "switch", type: "button", attrs: { role: "switch", "aria-label": `Include group ${g.label}` } },
+    el("span", { className: "knob" }));
+  const swLabel = el("span", { className: "switch-label small" });
+  const fold = el("button", { type: "button", className: "ghost icon-btn fold" }, icon("chevron"));
+  const metaLine = el("p", { className: "meta small muted" }, k.name, " · ", g.family);
+  if (g.score) {
+    const pct = Math.round(g.score * 100);
+    metaLine.append(" · ", el("span", { className: "meter", title: `Average similarity ${pct}%`, attrs: { "aria-hidden": "true" } },
+      el("span", { style: `width:${pct}%` })), ` ${pct}% similar`);
+  }
+  const mini = el("p", { className: "mini small" });
+  const header = el("header", {}, fold,
+    el("span", { className: "kind-icon" }, icon(g.kind)),
+    el("div", { className: "title" }, el("h3", { textContent: g.label }), metaLine, mini),
+    el("label", { className: "include" }, swLabel, sw));
+  fold.onclick = () => { g.collapsed = !g.collapsed; sync(); };
+
+  // plan sentence: Move N files from X → into Y [Browse…]
+  const moveCount = el("strong");
+  const trashNote = el("span", { className: "trash-note" });
+  const sources = [...new Set(g.files.map((f) => parent(f.src)))];
+  const from = sources.length === 1 ? where(sources[0]) : `${sources.length} folders`;
+  const target = el("input", { type: "text", className: "target", value: g.target, spellcheck: false, placeholder: "top folder",
+    attrs: { "aria-label": `Destination folder for ${g.label}` } });
+  const tag = el("span", { className: "tag", textContent: k.tag });
+  const onTarget = () => {
+    g.target = target.value.trim();
+    tag.textContent = "edited";
+    tiles.forEach((t) => t.sync());
+    updateTotals();
+  };
+  target.oninput = onTarget;
+  const browse = el("button", { type: "button", className: "browse with-icon", title: "Pick the destination folder" }, icon("folder"), "Browse…");
+  browse.onclick = async () => {
+    try {
+      const rel = await invoke("pick_target", { root, current: g.target });
+      if (rel === null) return;
+      target.value = rel;
+      onTarget();
+    } catch (e) {
+      setStatus(String(e), true);
+    }
+  };
+  const plan = el("div", { className: "plan" },
+    el("div", { className: "plan-step" }, el("span", { className: "plan-label", textContent: "Move" }),
+      el("div", {}, moveCount, el("span", { className: "muted", textContent: ` from ${from}` }), trashNote)),
+    icon("arrow", "plan-arrow"),
+    el("div", { className: "plan-step grow" }, el("span", { className: "plan-label", textContent: "Into" }),
+      el("div", { className: "target-row" }, el("span", { className: "target-box" }, icon("folder", "folder-icon"), target), browse, tag)));
+
+  // per-card tools: preview switch + set all
+  const hasImages = [...g.files, ...g.already].some((x) => isImg(x.src));
+  const cardPrev = hasImages ? previewSwitch(null, `Image previews for ${g.label}`) : null;
+  const setAll = (a) => { g.files.forEach((f) => (f.action = a)); sync(); };
+  const tools = el("div", { className: "card-tools" },
+    hasImages ? el("label", { className: "tool" }, cardPrev, el("span", { className: "with-icon" }, icon("image"), "Previews")) : el("span"),
+    el("div", { className: "tool" }, el("span", { className: "muted small", textContent: "Set all files to" }),
+      el("div", { className: "btn-group", attrs: { role: "group", "aria-label": `Set all files in ${g.label}` } },
+        ...FILE_ACTIONS.map(([a, t]) => { const b = el("button", { type: "button", className: `small-btn set-${a}`, textContent: t }); b.onclick = () => setAll(a); return b; }))));
+
+  // image viewer list: files to move first, then those already in the destination
+  const viewItems = [
+    ...g.files.filter((f) => isImg(f.src)).map((item) => ({ item, ref: false })),
+    ...g.already.filter((r) => isImg(r.src)).map((item) => ({ item, ref: true })),
+  ];
+  const openAt = (src) => openViewer(g, viewItems, viewItems.findIndex((v) => v.item.src === src), sync);
+
+  const tiles = [...g.files.map((f) => tile(g, f, false, openAt, sync)), ...g.already.map((r) => tile(g, r, true, openAt, sync))];
+  const moveTiles = tiles.filter((t) => !t.ref);
+  const refTiles = tiles.filter((t) => t.ref);
+  const already = refTiles.length
+    ? el("section", { className: "already" },
+        el("h4", { className: "small muted", textContent: `Already in ${where(g.target)}: for comparison (you can delete duplicates here)` }),
+        el("div", { className: "tiles compact" }, ...refTiles.map((t) => t.node)))
+    : null;
+
+  const body = el("div", { className: "card-body" }, ...[el("p", { className: "reason", textContent: g.reason }), plan, tools,
+    el("div", { className: "tiles" }, ...moveTiles.map((t) => t.node)), already].filter(Boolean));
+  card.append(header, body);
+
+  function sync() {
+    const n = g.files.filter((f) => f.action === "move").length;
+    const del = [...g.files, ...g.already].filter((x) => x.action === "trash").length;
+    card.classList.toggle("off", !g.on);
+    card.classList.toggle("collapsed", g.collapsed);
+    body.hidden = g.collapsed;
+    fold.setAttribute("aria-expanded", String(!g.collapsed));
+    fold.setAttribute("aria-label", `${g.collapsed ? "Expand" : "Collapse"} ${g.label}`);
+    sw.setAttribute("aria-checked", String(g.on));
+    swLabel.textContent = g.on ? "Included" : "Skipped";
+    moveCount.textContent = g.on ? `${n} of ${plural(g.files.length, "file")}` : "nothing (group skipped)";
+    trashNote.textContent = g.on && del ? ` · delete ${del}` : "";
+    mini.textContent = !g.collapsed ? "" : g.on
+      ? `${plural(n, "file")} → ${where(g.target)}${del ? ` · ${del} to delete` : ""}`
+      : "Skipped";
+    tiles.forEach((t) => t.sync());
+    updateTotals();
+  }
+  function setPreview(on) {
+    g.preview = on;
+    cardPrev?.setAttribute("aria-checked", String(on));
+    tiles.forEach((t) => t.fill());
+  }
+  sw.onclick = () => {
+    g.on = !g.on;
+    // re-including a remembered-Keep group: a group with nothing to move would be pointless
+    if (g.on && g.files.every((f) => f.action === "keep")) g.files.forEach((f) => (f.action = "move"));
+    sync();
+  };
+  if (cardPrev) cardPrev.onclick = () => { setPreview(!g.preview); syncGlobalPreview(); };
+  cards.push({ g, setPreview, hasImages, sync });
+  setPreview(g.preview);
+  sync();
+  return card;
+}
+
+/// One file. `ref` = already in the destination (Keep/Delete only), otherwise Move/Keep/Delete.
+function tile(g, item, ref, openAt, cardSync) {
+  const name = base(item.src);
+  const img = isImg(item.src);
+  const thumb = img
+    ? el("button", { className: "thumb", type: "button", title: "Open preview", attrs: { "aria-label": `Preview ${name}` } })
+    : el("div", { className: "thumb" });
+  if (img) thumb.onclick = () => openAt(item.src);
+
+  const dest = el("span", { className: "tile-dest small" });
+  const seg = segmented(ref ? REF_ACTIONS : FILE_ACTIONS, () => item.action, (a) => { item.action = a; cardSync(); }, `What to do with ${name}`);
+
+  const meta = el("div", { className: "tile-meta" }, el("span", { className: "tile-name", textContent: name, title: item.src }));
+  if (!ref) meta.append(el("span", { className: "tile-from small muted", textContent: `from ${where(parent(item.src))}` }));
+  meta.append(dest);
+  const node = el("div", { className: `tile ${ref ? "ref" : ""}` }, thumb, meta, seg);
+
+  return {
+    node,
+    ref,
+    fill: () => thumb.replaceChildren(thumbContent(item.src, g.preview)),
+    sync() {
+      node.dataset.action = g.on ? item.action : "keep";
+      seg.sync(!g.on);
+      dest.textContent = {
+        move: `→ ${where(join(g.target, item.sub))}`,
+        keep: ref ? "already here" : "stays where it is",
+        trash: "→ Trash",
+      }[item.action];
+    },
+  };
+}
+
+const setShown = (on) => () => {
+  groups.forEach((g) => {
+    if (filter && g.kind !== filter) return;
+    g.on = on;
+    g.files.forEach((f) => (f.action = on ? "move" : "keep"));
+    g.already.forEach((r) => (r.action = "keep"));
+  });
+  render();
+};
+$("inc-all").onclick = setShown(true);
+$("skip-all").onclick = setShown(false);
+
+const foldShown = (collapsed) => () => cards.forEach((c) => {
+  if (filter && c.g.kind !== filter) return;
+  c.g.collapsed = collapsed;
+  c.sync();
+});
+$("expand-all").onclick = foldShown(false);
+$("collapse-all").onclick = foldShown(true);
+
+// ---------- totals & apply ----------
+function selected() {
+  const on = groups.filter((g) => g.on);
+  return {
+    moves: on.flatMap((g) => g.files.filter((f) => f.action === "move").map((f) => ({ src: f.src, dir: join(g.target, f.sub) }))),
+    trash: on.flatMap((g) => [...g.files, ...g.already].filter((x) => x.action === "trash").map((x) => x.src)),
+  };
+}
+
+function updateTotals() {
+  const { moves, trash } = selected();
+  const dirs = new Set(moves.map((m) => m.dir)).size;
+  const parts = [];
+  if (moves.length) parts.push(el("span", {}, el("strong", { textContent: plural(moves.length, "file") }), ` will be moved into ${plural(dirs, "folder")}`));
+  if (trash.length) parts.push(el("span", { className: "danger" }, el("strong", { textContent: plural(trash.length, "file") }), " will be deleted (to Trash)"));
+  $("totals").replaceChildren(...(parts.length ? parts.flatMap((p, i) => (i ? [" · ", p] : [p])) : [el("span", { className: "muted", textContent: "Nothing selected" })]));
+  $("apply").disabled = !moves.length && !trash.length;
+}
+
+$("apply").onclick = () => {
+  const { moves, trash } = selected();
+  const byDir = new Map();
+  moves.forEach((m) => byDir.set(m.dir, (byDir.get(m.dir) || 0) + 1));
+  $("confirm-title").textContent = trash.length ? (moves.length ? "Move and delete these files?" : "Delete these files?") : "Move these files?";
+  $("confirm-text").textContent = moves.length ? `${plural(moves.length, "file")} will be moved inside ${root}:` : "";
+  $("confirm-list").hidden = !moves.length;
+  $("confirm-list").replaceChildren(...[...byDir].sort().map(([d, n]) =>
+    el("li", {}, el("span", { className: "path with-icon" }, icon("folder"), where(d)), el("span", { className: "muted", textContent: plural(n, "file") }))));
+  $("confirm-trash").hidden = !trash.length;
+  $("confirm-trash-title").replaceChildren(icon("trash"), `${plural(trash.length, "file")} will be moved to the system Trash:`);
+  const shown = trash.slice(0, 15).map((t) => el("li", { className: "path", textContent: t }));
+  if (trash.length > 15) shown.push(el("li", { className: "muted", textContent: `…and ${trash.length - 15} more` }));
+  $("confirm-trash-list").replaceChildren(...shown);
+  $("confirm-ok").textContent = trash.length ? (moves.length ? "Move & delete" : "Delete files") : "Move files";
+  $("confirm-ok").className = trash.length ? "danger-btn" : "primary";
+  $("confirm").returnValue = "";
+  $("confirm").showModal();
+};
+
+$("confirm").onclose = async () => {
+  if ($("confirm").returnValue !== "ok") return;
+  const { moves, trash } = selected();
+  rememberKept();
+  setStatus("");
+  busy("apply");
+  try {
+    const r = await invoke("apply", { root, moves, trash });
+    clearResults();
+    const done = [r.moved && `moved ${plural(r.moved, "file")}`, r.trashed && `sent ${plural(r.trashed, "file")} to the Trash`].filter(Boolean).join(" and ") || "nothing changed";
+    const tail = [
+      r.moved ? "Undo puts moved files back" : null,
+      r.trashed ? "deleted files can be restored from your system Trash" : null,
+    ].filter(Boolean).join("; ");
+    report(`${r.cancelled ? "Stopped early: " : ""}${done[0].toUpperCase()}${done.slice(1)}.${tail ? ` ${tail[0].toUpperCase()}${tail.slice(1)}.` : ""}`, r.errors);
+  } catch (e) {
+    setStatus(`Apply failed: ${e}`, true);
+  }
+  busy(null);
+  refreshUndo();
+};
+
+$("undo").onclick = async () => {
+  setStatus("");
+  busy("undo");
+  try {
+    const r = await invoke("undo_last", { root });
+    clearResults();
+    const rest = r.cancelled ? ' Stopped early: click "Undo last apply" again to restore the rest.' : "";
+    report(`Restored ${plural(r.moved, "file")} to their original location.${rest}`, r.errors);
+  } catch (e) {
+    setStatus(`Undo failed: ${e}`, true);
+  }
+  busy(null);
+  refreshUndo();
+};
+
+/// Remember files left on Keep (in included groups, or in groups switched off); forget those now moving.
+function rememberKept() {
+  const kept = loadKept();
+  for (const g of groups) for (const f of g.files) {
+    if (!g.on || f.action === "keep") kept.add(f.src);
+    else kept.delete(f.src);
+  }
+  localStorage.setItem(keptKey(), JSON.stringify([...kept]));
+}
+
+function report(msg, errors) {
+  setStatus(errors.length ? `${msg} ${plural(errors.length, "problem")}:` : msg, errors.length > 0);
+  if (errors.length) $("groups").append(el("ul", { className: "errors" }, ...errors.map((e) => el("li", { textContent: e }))));
+}
+
+// ---------- image viewer ----------
+// Always shows the full image: opening it is an explicit request, whatever the preview setting.
+let V = null; // { g, items, i, sync }
+
+function openViewer(g, items, i, sync) {
+  V = { g, items, i: Math.max(0, i), sync };
+  showViewer();
+  $("viewer").showModal();
+}
+
+function showViewer() {
+  const { item, ref } = V.items[V.i];
+  const name = base(item.src);
+  $("v-img").src = assetUrl(item.src);
+  $("v-img").alt = name;
+  $("v-name").textContent = name;
+  $("v-pos").textContent = `${V.i + 1} / ${V.items.length} · ${V.g.label}`;
+  $("v-path").textContent = ref
+    ? `${item.src} (already in the destination)`
+    : `${item.src}  →  ${join(V.g.target, item.sub, name)}`;
+  const seg = segmented(ref ? REF_ACTIONS : FILE_ACTIONS, () => item.action,
+    (a) => { item.action = a; V.sync(); showViewer(); }, `What to do with ${name}`);
+  seg.sync(!V.g.on);
+  $("v-actions").replaceChildren(seg);
+  $("v-prev").disabled = V.items.length < 2;
+  $("v-next").disabled = V.items.length < 2;
+}
+
+const step = (d) => { V.i = (V.i + d + V.items.length) % V.items.length; showViewer(); };
+$("v-prev").onclick = () => step(-1);
+$("v-next").onclick = () => step(1);
+$("v-close").onclick = () => $("viewer").close();
+$("viewer").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft") step(-1);
+  if (e.key === "ArrowRight") step(1);
+});
+$("viewer").addEventListener("click", (e) => { if (e.target === $("viewer")) $("viewer").close(); }); // backdrop
