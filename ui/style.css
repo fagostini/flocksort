@@ -261,6 +261,12 @@ dialog::backdrop { background: rgb(10 12 20 / .45); backdrop-filter: blur(3px); 
 .confirm-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 12px; border-top: 1px solid var(--line); }
 .confirm-list li:first-child { border-top: none; }
 .confirm-list .icon { color: var(--muted); }
+.confirm-list li.tree-row { padding-top: 5px; padding-bottom: 5px; border-top: none; }
+.confirm-list li.untouched { color: var(--muted); }
+.confirm-list .new-tag { padding: 0 7px; font-size: 10.5px; background: var(--new-soft); color: var(--new); }
+.delta { display: flex; gap: 10px; font-variant-numeric: tabular-nums; }
+.delta .plus { color: var(--new); font-weight: 600; }
+.delta .minus { color: var(--muted); }
 .confirm-trash { margin: 14px 0 10px; padding: 12px 14px; border-radius: 10px; background: var(--err-soft); color: var(--err); }
 .confirm-trash .confirm-list { background: var(--panel); color: var(--fg); border-color: color-mix(in srgb, var(--err) 35%, var(--line)); margin-bottom: 8px; }
 .confirm-trash li { display: block; }

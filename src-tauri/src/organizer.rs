@@ -811,6 +811,11 @@ pub fn apply(root: &Path, moves: &[MoveReq], trash: &[String], progress: Progres
     ApplyResult { moved: log.moves.len(), trashed, errors, cancelled }
 }
 
+/// Which of these folders (relative to root) don't exist yet. Unsafe paths are left out.
+pub fn missing_dirs(root: &Path, dirs: &[String]) -> Vec<String> {
+    dirs.iter().filter(|d| safe_rel(d, true).is_ok_and(|p| !root.join(p).is_dir())).cloned().collect()
+}
+
 pub fn latest_undo_log(root: &Path) -> Option<PathBuf> {
     fs::read_dir(root)
         .ok()?
@@ -1024,6 +1029,8 @@ mod tests {
         assert_eq!(inv.already.len(), 3);
         let rome = find("new", "Downloads/Holiday Rome");
         assert_eq!(rome.files.len(), 2);
+        let probe = ["", "Docs/Invoices", "Downloads/Holiday Rome", "../escape"].map(String::from);
+        assert_eq!(missing_dirs(&root, &probe), ["Downloads/Holiday Rome"]);
         let docs = find("type", "Documents");
         assert_eq!(docs.files[0].src, "notes.txt");
 

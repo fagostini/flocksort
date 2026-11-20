@@ -108,6 +108,11 @@ fn cancel(cancel: State<Cancel>) {
 }
 
 #[tauri::command]
+fn missing_dirs(root: String, dirs: Vec<String>) -> Vec<String> {
+    organizer::missing_dirs(Path::new(&root), &dirs)
+}
+
+#[tauri::command]
 fn can_undo(root: String) -> bool {
     organizer::latest_undo_log(Path::new(&root)).is_some()
 }
@@ -116,7 +121,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Cancel::default())
-        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo])
+        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs])
         .run(tauri::generate_context!())
         .expect("error while running Organize");
 }

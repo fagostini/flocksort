@@ -35,7 +35,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - Per-file **Move / Keep / Delete** choice, **Set all** per group, per-group on/off switch, bulk include/skip, and filter chips by proposal type.
 - **Remembers kept files** per folder: files you chose to keep are pre-set to Keep on the next scan.
 - **Delete duplicates**: files already in the destination can be marked **Delete** too, e.g. after spotting a duplicate in the comparison row.
-- Running total at the bottom ("11 files will be moved into 4 folders · 1 file will be deleted") and a confirmation dialog listing every destination folder and, separately in red, every file to delete.
+- Running total at the bottom ("11 files will be moved into 4 folders · 1 file will be deleted") and a confirmation dialog with a before/after folder tree (files in and out per folder, folders to be created marked **new**) and, separately in red, every file to delete.
 
 **Safety**
 - **Nothing is deleted unless you choose Delete** for that file, and deleted files go to the **system Trash / Recycle Bin**, not removed permanently.
@@ -135,7 +135,7 @@ cargo test
    Click an image tile to open the full-size viewer: browse with ← / →, and choose Move / Keep / Delete from there too.
    Files you leave on **Keep** (or in a skipped group) when you apply are remembered for that folder: the next Analyze shows them again but already set to Keep, and groups where every file was kept start skipped, at the bottom. Set a file back to Move to forget it.
    The filter chips (*All / Join existing folder / New folder / Sort by type*) only change what you see; **Include all shown / Skip all shown** act on the visible cards.
-5. **Review & apply…**: the bottom bar shows how many files will be moved and deleted. The confirmation lists every destination folder and, in red, every file going to the Trash. Everything included is applied, whatever the current filter.
+5. **Review & apply…**: the bottom bar shows how many files will be moved and deleted. The confirmation shows the affected folders as a tree, with +N files in, −N out, and **new** on folders that will be created, plus, in red, every file going to the Trash. Everything included is applied, whatever the current filter.
 6. **Undo last apply**: puts every moved file back where it was and removes folders the app created, if they are now empty. Repeat it to undo earlier applies. **Cancel** stops it; the files not yet restored stay in the log for the next Undo. Deleted files are not restored by Undo: restore them from your system Trash.
 
 ### What gets scanned
@@ -195,7 +195,7 @@ ui/
 - **Semantic grouping:** an offline embedding model (e.g. the `fastembed` crate, ~80 MB ONNX model) so documents about the same topic group together even with different wording or language.
 - **OCR** for scanned PDFs and photos of documents (Tesseract).
 - **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
-- **Better UI:** drag & drop files between groups, merge/split groups, before/after folder tree preview.
+- **Better UI:** drag & drop files between groups, merge/split groups.
 - **More previews:** first-page PDF thumbnails, text snippets for documents, HEIC/RAW support, and cached small thumbnails for very large photo folders.
 - **Settings** for the home/year-split heuristics, ignore patterns, and custom type families.
 - **Rules & watch mode:** save accepted decisions as rules ("PDFs with *enel* go to `Docs/Invoices`") and apply them automatically to new files in `Downloads`.

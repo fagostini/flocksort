@@ -459,15 +459,34 @@ function updateTotals() {
   $("apply").disabled = !moves.length && !trash.length;
 }
 
-$("apply").onclick = () => {
+/// Affected folders as an indented tree: files in (+) and out (−) per folder, "new" if it will be created.
+async function changeTree(moves, trash) {
+  const delta = new Map(); // dir -> [in, out]
+  const bump = (d, i) => { const v = delta.get(d) || [0, 0]; v[i]++; delta.set(d, v); };
+  moves.forEach((m) => { bump(m.dir, 0); bump(parent(m.src), 1); });
+  trash.forEach((t) => bump(parent(t), 1));
+  const dirs = new Set();
+  for (const d of delta.keys()) for (let p = d; ; p = parent(p)) { dirs.add(p); if (!p) break; }
+  const missing = new Set(await invoke("missing_dirs", { root, dirs: [...dirs] }).catch(() => []));
+  const key = (d) => d.split("/").join("\u0001"); // sort children right after their parent
+  return [...dirs].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0)).map((d) => {
+    const [i, o] = delta.get(d) || [0, 0];
+    const isNew = missing.has(d);
+    return el("li", { className: `tree-row${i || o ? "" : " untouched"}`, style: `padding-left:${12 + (d ? d.split("/").length : 0) * 18}px` },
+      el("span", { className: "path with-icon" }, icon(isNew ? "new" : "folder"), d ? base(d) : $("root-name").textContent,
+        isNew ? el("span", { className: "tag new-tag", textContent: "new" }) : null),
+      el("span", { className: "delta small" },
+        i ? el("span", { className: "plus", textContent: `+${i}`, title: `${plural(i, "file")} moved in` }) : null,
+        o ? el("span", { className: "minus", textContent: `\u2212${o}`, title: `${plural(o, "file")} moved out or deleted` }) : null));
+  });
+}
+
+$("apply").onclick = async () => {
   const { moves, trash } = selected();
-  const byDir = new Map();
-  moves.forEach((m) => byDir.set(m.dir, (byDir.get(m.dir) || 0) + 1));
   $("confirm-title").textContent = trash.length ? (moves.length ? "Move and delete these files?" : "Delete these files?") : "Move these files?";
-  $("confirm-text").textContent = moves.length ? `${plural(moves.length, "file")} will be moved inside ${root}:` : "";
+  $("confirm-text").textContent = moves.length ? `${plural(moves.length, "file")} will be moved. Folders after the change (+ in, \u2212 out):` : "";
   $("confirm-list").hidden = !moves.length;
-  $("confirm-list").replaceChildren(...[...byDir].sort().map(([d, n]) =>
-    el("li", {}, el("span", { className: "path with-icon" }, icon("folder"), where(d)), el("span", { className: "muted", textContent: plural(n, "file") }))));
+  $("confirm-list").replaceChildren(...(moves.length ? await changeTree(moves, trash) : []));
   $("confirm-trash").hidden = !trash.length;
   $("confirm-trash-title").replaceChildren(icon("trash"), `${plural(trash.length, "file")} will be moved to the system Trash:`);
   const shown = trash.slice(0, 15).map((t) => el("li", { className: "path", textContent: t }));
