@@ -209,11 +209,11 @@ $("analyze").onclick = async () => {
     // kept groups last, so new proposals come first
     groups.sort((a, b) => a.on === b.on ? 0 : a.on ? -1 : 1);
     if (groups.length) render();
-    const n = groups.reduce((t, g) => t + g.files.filter((f) => kept.has(f.src)).length, 0);
-    if (n) setStatus(`${plural(n, "file")} you kept last time ${n === 1 ? "is" : "are"} set to Keep.`);
     else clearResults(el("div", { className: "empty" }, el("div", { className: "empty-icon" }, icon("sparkle")),
       el("p", {}, el("strong", { textContent: "Nothing to reorganise here." })),
       el("p", { className: "muted", textContent: "Try a looser grouping setting." })));
+    const n = groups.reduce((t, g) => t + g.files.filter((f) => kept.has(f.src)).length, 0);
+    if (n) setStatus(`${plural(n, "file")} you kept last time ${n === 1 ? "is" : "are"} set to Keep.`);
   } catch (e) {
     if (e === "cancelled") setStatus("Scan cancelled. Nothing was changed.");
     else setStatus(`Analysis failed: ${e}`, true);
