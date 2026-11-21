@@ -186,7 +186,7 @@ ui/
 - **Fixed heuristics.** "Home" means the folder holds at least half of the group and the group is at least ⅓ of that folder; year split starts at 15 files. These rules are not configurable yet.
 - **Previews** cover formats the system web view can display (JPEG, PNG, GIF, WebP, BMP, SVG, AVIF). HEIC and RAW photos show a type badge, and there is no preview for PDFs or documents yet. Thumbnails are the full images scaled down, so groups with hundreds of large photos can be slow to scroll.
 - **Only the top 3 words** form a group's label; labels can be odd for mixed groups (just edit the target).
-- **Content formats:** XLSX reads only shared strings (not numbers or formulas); EML has no MIME decoding, so base64-only bodies and encoded subjects give little text.
+- **Content formats:** XLSX reads only shared strings (not numbers or formulas). EML decodes base64, quoted-printable and encoded subjects, but non-Western charsets other than UTF-8 (e.g. Cyrillic ISO-8859-5) are read as Latin-1.
 - **Undo only covers moves made by the app.** If files are changed by other programs between apply and undo, those entries are reported and kept for retry.
 - Proposals are recomputed on each Analyze (file text comes from the cache; grouping reruns). Your edits to targets are not saved, only which files you kept.
 

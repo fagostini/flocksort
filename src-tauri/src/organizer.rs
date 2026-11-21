@@ -20,7 +20,7 @@ const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
 const UNDO_PREFIX: &str = ".organize-undo-";
 const CACHE_FILE: &str = ".organize-cache.json";
 /// Bump when text extraction changes, so old cached words are re-read.
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 const NAME_STOP: &[&str] = &[
     "copy", "copia", "final", "finale", "new", "nuovo", "old", "draft", "bozza", "the", "and", "for",
@@ -217,29 +217,202 @@ fn pdf_text_inner(path: &Path) -> Option<String> {
         .filter(non_empty)
 }
 
-/// Subject + body words of an email. Headers other than Subject, base64 lines (attachments,
-/// encoded parts) and HTML tags are dropped.
-// ponytail: no MIME decoding; base64-only bodies and =?utf-8?...?= subjects yield little text.
-// Add a mail-parser crate if real mailboxes group badly.
+/// Subject + body words of an email: MIME parts are walked, base64 / quoted-printable decoded,
+/// `=?charset?B|Q?...?=` subjects decoded, HTML tags, styles and scripts dropped. Only text/* parts
+/// count; attachments and undeclared binary are skipped.
 fn eml_text(raw: &str) -> String {
-    let (head, body) = raw.split_once("\r\n\r\n").or_else(|| raw.split_once("\n\n")).unwrap_or((raw, ""));
-    let subject = head.lines().find_map(|l| l.strip_prefix("Subject:")).unwrap_or("");
-    let mut out = String::from(subject);
-    for line in body.lines() {
-        let l = line.trim();
-        let skip = l.starts_with("--") || l.contains(": ") && l.split(':').next().is_some_and(|h| !h.contains(' '))
-            || (l.len() > 40 && !l.contains(' '));
-        if skip {
-            continue;
+    let (head, _) = split_head(raw);
+    let h = headers(head);
+    let mut out = decode_words(header(&h, "subject").unwrap_or(""));
+    mime_text(raw, &mut out, 0);
+    out
+}
+
+fn split_head(s: &str) -> (&str, &str) {
+    if let Some(b) = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')) {
+        return ("", b); // part with no headers
+    }
+    s.split_once("\r\n\r\n").or_else(|| s.split_once("\n\n")).unwrap_or((s, ""))
+}
+
+/// Unfolded (name lowercased, value) header pairs.
+fn headers(head: &str) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = Vec::new();
+    for l in head.lines() {
+        if l.starts_with([' ', '\t']) {
+            if let Some(last) = v.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(l.trim());
+            }
+        } else if let Some((k, val)) = l.split_once(':') {
+            v.push((k.trim().to_ascii_lowercase(), val.trim().to_string()));
         }
-        let mut in_tag = false;
-        out.push(' ');
-        out.extend(l.chars().filter(|&c| {
-            in_tag = (in_tag || c == '<') && c != '>';
-            !in_tag && c != '>'
-        }));
+    }
+    v
+}
+
+fn header<'a>(h: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    h.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+/// `boundary="x"` / `charset=utf-8` parameter of a header value.
+fn param(v: &str, name: &str) -> Option<String> {
+    v.split(';').skip(1).find_map(|p| {
+        let (k, val) = p.split_once('=')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| val.trim().trim_matches('"').to_string())
+    })
+}
+
+fn mime_text(part: &str, out: &mut String, depth: u8) {
+    let (head, body) = split_head(part);
+    let h = headers(head);
+    let ct = header(&h, "content-type").unwrap_or("text/plain");
+    let lc = ct.to_ascii_lowercase();
+    if lc.starts_with("multipart/") {
+        if depth > 8 {
+            return;
+        }
+        // No boundary parameter: take it from the first delimiter line.
+        let Some(b) = param(ct, "boundary").or_else(|| body.lines().find_map(|l| l.trim().strip_prefix("--").map(str::to_string)))
+        else { return };
+        for chunk in body.split(&format!("--{b}")).skip(1) {
+            if chunk.starts_with("--") {
+                break; // closing delimiter
+            }
+            let chunk = chunk.split_once('\n').map_or("", |(_, rest)| rest); // rest of the delimiter line
+            mime_text(chunk, out, depth + 1);
+        }
+        return;
+    }
+    if !lc.starts_with("text/") {
+        return;
+    }
+    let bytes = match header(&h, "content-transfer-encoding").map(str::to_ascii_lowercase).as_deref() {
+        Some("base64") => b64(body),
+        Some("quoted-printable") => qp(body, false),
+        _ => body.as_bytes().to_vec(),
+    };
+    let Some(text) = decode_charset(bytes, param(ct, "charset").as_deref()) else { return };
+    out.push(' ');
+    out.push_str(&if lc.starts_with("text/html") { html_text(&text) } else { text });
+}
+
+/// Decode RFC 2047 encoded words; whitespace between adjacent encoded words is dropped.
+fn decode_words(s: &str) -> String {
+    let (mut out, mut rest, mut last_encoded) = (String::new(), s, false);
+    while let Some(i) = rest.find("=?") {
+        let (before, after) = rest.split_at(i);
+        let mut it = after[2..].splitn(3, '?');
+        let parsed = (|| {
+            let (cs, enc, tail) = (it.next()?, it.next()?, it.next()?);
+            let j = tail.find("?=")?;
+            let bytes = match enc {
+                "B" | "b" => b64(&tail[..j]),
+                "Q" | "q" => qp(&tail[..j], true),
+                _ => return None,
+            };
+            Some((decode_charset(bytes, Some(cs)).unwrap_or_default(), 2 + cs.len() + enc.len() + 2 + j + 2))
+        })();
+        let Some((word, used)) = parsed else {
+            out.push_str(&rest[..i + 2]);
+            rest = &rest[i + 2..];
+            last_encoded = false;
+            continue;
+        };
+        if !(last_encoded && before.trim().is_empty()) {
+            out.push_str(before);
+        }
+        out.push_str(&word);
+        rest = &after[used..];
+        last_encoded = true;
+    }
+    out + rest
+}
+
+fn b64(s: &str) -> Vec<u8> {
+    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue, // whitespace, padding
+        };
+        acc = (acc << 6 | u32::from(v)) & 0xFFFF;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
     }
     out
+}
+
+/// Quoted-printable; `header` = Q-encoding, where `_` is a space.
+fn qp(s: &str, header: bool) -> Vec<u8> {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        match b[i] {
+            b'=' => {
+                let hex = b.get(i + 1..i + 3).filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+                if let Some(h) = hex {
+                    out.push(u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap());
+                    i += 3;
+                } else {
+                    // soft line break "=\r\n"
+                    i += 1;
+                    i += usize::from(b.get(i) == Some(&b'\r'));
+                    i += usize::from(b.get(i) == Some(&b'\n'));
+                }
+                continue;
+            }
+            b'_' if header => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// No declared charset: must be valid UTF-8, otherwise it's binary and skipped.
+// ponytail: every iso-8859-* / windows-125* is read as Latin-1; fine for Western text, wrong
+// for e.g. Cyrillic. Add encoding_rs if non-Western mail matters.
+fn decode_charset(b: Vec<u8>, charset: Option<&str>) -> Option<String> {
+    match charset.map(str::to_ascii_lowercase) {
+        Some(c) if c.starts_with("iso-8859") || c.starts_with("windows-125") || c == "latin1" => Some(b.iter().map(|&x| char::from(x)).collect()),
+        Some(_) => Some(String::from_utf8_lossy(&b).into_owned()),
+        None => String::from_utf8(b).ok(),
+    }
+}
+
+/// Visible text of HTML: style/script blocks and tags become spaces.
+// ponytail: only the common entities are decoded.
+fn html_text(s: &str) -> String {
+    let lc = s.to_ascii_lowercase(); // same byte offsets as `s`
+    let (mut visible, mut i) = (String::new(), 0);
+    while i < s.len() {
+        let block = ["<style", "<script"].iter().filter_map(|t| lc[i..].find(t).map(|p| (p + i, &t[1..]))).min();
+        let Some((p, tag)) = block else {
+            visible.push_str(&s[i..]);
+            break;
+        };
+        visible.push_str(&s[i..p]);
+        let close = format!("</{tag}>");
+        i = lc[p..].find(&close).map_or(s.len(), |q| p + q + close.len());
+    }
+    let mut in_tag = false;
+    let text: String = visible
+        .chars()
+        .map(|c| {
+            let hide = in_tag || c == '<';
+            in_tag = hide && c != '>';
+            if hide { ' ' } else { c }
+        })
+        .collect();
+    text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
 }
 
 fn extract_text(path: &Path, ext: &str, size: u64) -> Option<String> {
@@ -942,6 +1115,22 @@ mod tests {
         assert_eq!(t.split_whitespace().collect::<Vec<_>>(), ["Quarterly", "budget", "forecast"]);
         assert_eq!(extract_text(&p, "xlsx", 0), None, "no sharedStrings entry -> no text");
         fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn eml_mime_decoding() {
+        let mail = "Subject: =?UTF-8?B?RmF0dHVyYQ==?= =?UTF-8?B?IGx1Y2U=?= =?ISO-8859-1?Q?_caf=E9_bar?=\r\n\
+            Content-Type: multipart/mixed;\r\n boundary=\"OUT\"\r\n\r\npreamble ignored\r\n\
+            --OUT\r\nContent-Type: multipart/alternative; boundary=IN\r\n\r\n\
+            --IN\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+            Bolletta luce=C3=A0 soft=\r\nbreak\r\n\
+            --IN\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+            PHN0eWxlPi5mb28gewogIGNvbG9yOiByZWQgfQo8L3N0eWxlPjxwPkVuZWwmbmJzcDtlbmVyZ2lhPC9wPg==\r\n\
+            --IN--\r\n\
+            --OUT\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQ=\r\n\
+            --OUT--\r\n";
+        let words: Vec<_> = eml_text(mail).split_whitespace().map(str::to_owned).collect();
+        assert_eq!(words, ["Fattura", "luce", "café", "bar", "Bolletta", "luceà", "softbreak", "Enel", "energia"]);
     }
 
     #[test]
