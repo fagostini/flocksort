@@ -48,7 +48,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 **Other**
 - 100% offline and local; no account or network needed.
 - Light and dark theme follow the system; keyboard navigable.
-- **Progress bar with stages** (Count files → Read names & contents → Group similar files) showing "1,240 of 8,500 · 14%". It appears only for jobs longer than half a second.
+- **Progress bar with stages** (Count files → Read names & contents → Group similar files) showing "1,240 of 8,500 · 14%". It appears only for jobs longer than 0.4 seconds.
 - **Cancel** a running scan (nothing changes), apply (stops before the next file; moves already done stay and can be undone) or undo (files not yet restored stay in the undo log; run Undo again to finish).
 - Responsive UI: all work runs in the background.
 
