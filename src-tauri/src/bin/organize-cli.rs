@@ -16,6 +16,7 @@ options for plan / apply:
   --folder-share <0-1>   group is at least this share of its home folder (default 0.33)
   --year-split <n>       year subfolders for new folders of at least n files (default 15)
   --ignore <glob>        skip file/folder names matching, e.g. '*.tmp' (repeatable)
+  --ocr                  read text from scans and photos with tesseract (slow)
   --json                 plan only: print the proposals as JSON";
 
 fn main() {
@@ -42,6 +43,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "--year-split" => opts.year_split_min = num(a, it.next())?,
             "--ignore" => opts.ignore.push(it.next().ok_or(format!("--ignore needs a pattern\n\n{USAGE}"))?.clone()),
             "--no-loose" => opts.singletons = false,
+            "--ocr" => opts.ocr = true,
             "--json" => json = true,
             _ => return Err(format!("unknown option {a}\n\n{USAGE}")),
         }

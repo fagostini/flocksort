@@ -112,6 +112,14 @@ function thumbContent(rel, preview) {
   if (TEXT.has(x)) {
     const holder = badge(rel);
     return whenVisible(holder, async () => {
+      // PDFs: rendered first page when pdftoppm is installed, otherwise a text snippet.
+      const page = x === "pdf" && tools.pdf ? await invoke("thumb", { root, rel }).catch(() => null) : null;
+      if (!holder.isConnected) return;
+      if (page && page.byteLength) {
+        const img = el("img", { alt: "", className: "page", src: URL.createObjectURL(new Blob([page], { type: "image/png" })) });
+        img.onload = () => URL.revokeObjectURL(img.src);
+        return holder.replaceWith(img);
+      }
       const text = await invoke("snippet", { root, rel }).catch(() => null);
       if (text && holder.isConnected) holder.replaceWith(el("span", { className: "snippet", textContent: text, title: text }));
     });
@@ -197,13 +205,27 @@ $("sim").oninput = () => ($("simval").value = `${Math.round($("sim").value * 100
 // ---------- advanced settings (remembered) ----------
 const ADV = ["home-share", "folder-share", "year-split", "ignore"];
 const ADV_DEFAULT = Object.fromEntries(ADV.map((id) => [id, $(id).defaultValue]));
-const saveAdv = () => localStorage.setItem("advanced", JSON.stringify(Object.fromEntries(ADV.map((id) => [id, $(id).value]))));
+const saveAdv = () => localStorage.setItem("advanced", JSON.stringify({
+  ...Object.fromEntries(ADV.map((id) => [id, $(id).value])), ocr: $("ocr").checked }));
 const savedAdv = JSON.parse(localStorage.getItem("advanced") || "{}");
 for (const id of ADV) {
   if (id in savedAdv) $(id).value = savedAdv[id];
   $(id).onchange = saveAdv;
 }
-$("adv-reset").onclick = () => { for (const id of ADV) $(id).value = ADV_DEFAULT[id]; saveAdv(); };
+$("ocr").checked = !!savedAdv.ocr;
+$("ocr").onchange = saveAdv;
+$("adv-reset").onclick = () => { for (const id of ADV) $(id).value = ADV_DEFAULT[id]; $("ocr").checked = false; saveAdv(); };
+// Optional external tools: OCR needs tesseract; PDF page previews need pdftoppm.
+let tools = { ocr: null, pdf: false };
+invoke("tools").then((t) => {
+  tools = t;
+  if (t.ocr) $("ocr-label").textContent += ` · ${t.ocr.replaceAll("+", ", ")}`;
+  else {
+    $("ocr").checked = false;
+    $("ocr").disabled = true;
+    $("ocr-label").textContent = "OCR unavailable: install tesseract (and poppler for PDFs)";
+  }
+});
 // Out-of-range or empty numbers fall back to the field's limits / default.
 const advNum = (id) => {
   const e = $(id), v = Number(e.value);
@@ -216,6 +238,7 @@ const analyzeOpts = () => ({
   folderShare: advNum("folder-share") / 100,
   yearSplitMin: Math.round(advNum("year-split")),
   ignore: $("ignore").value.split(",").map((s) => s.trim()).filter(Boolean),
+  ocr: $("ocr").checked && !$("ocr").disabled,
 });
 
 $("pick").onclick = async () => {
@@ -437,7 +460,7 @@ function renderCard(g) {
   const setAll = (a) => { g.files.forEach((f) => (f.action = a)); sync(); };
   const tools = el("div", { className: "card-tools" },
     hasPreviews ? el("label", { className: "tool" }, cardPrev, el("span", { className: "with-icon" }, icon("image"), "Previews")) : el("span"),
-    groupPicker(g, "Merge into…", [], (v) => moveFiles(g, g.files.map((f) => f.src), groups[Number(v)])),
+    groups.length > 1 ? groupPicker(g, "Merge into…", [], (v) => moveFiles(g, g.files.map((f) => f.src), groups[Number(v)])) : null,
     el("div", { className: "tool" }, el("span", { className: "muted small", textContent: "Set all files to" }),
       el("div", { className: "btn-group", attrs: { role: "group", "aria-label": `Set all files in ${g.label}` } },
         ...FILE_ACTIONS.map(([a, t]) => { const b = el("button", { type: "button", className: `small-btn set-${a}`, textContent: t }); b.onclick = () => setAll(a); return b; }))));

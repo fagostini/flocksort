@@ -17,6 +17,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - Matches files by **name similarity**: names are split into words, and numbers, dates and noise words (`copy`, `final`, `v2`, `IMG`, `DSC`, …) are ignored, so `Invoice_Enel_2024_01.pdf` and `invoice-enel-march final.pdf` match.
 - Matches files by **content similarity**: reads text from PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB, EML, TXT, MD, CSV, TEX and RTF.
 - **Adjustable similarity threshold**: a slider sets how loose or strict the groups are.
+- **OCR for scans and photos of documents** (optional, off by default): with `tesseract` installed, images and PDFs without a text layer are read by OCR, so a scanned invoice groups with the other invoices.
 - **Advanced settings** (remembered): when a folder counts as a group's existing home, when year subfolders start, and name patterns to ignore (`*.tmp`, `Backup*`).
 - **Automatic group names** from the most typical words in each group (e.g. *Invoice Enel*, *Holiday Rome*).
 
@@ -29,7 +30,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 
 **Review & control**
 - One colour-coded card per group that reads as a sentence: **Move** *N files from X* **→ Into** *folder Y*.
-- **Previews on demand**: off by default (fast, and nothing is loaded until you ask). Turn them on for all groups with the global **Previews** switch (remembered between sessions) or per group with the card's **Previews** switch. Photos use the small thumbnail embedded by the camera when there is one (fast in big photo folders, and the only preview for HEIC and RAW files); documents show the first lines of their text. Previews load only as tiles scroll into view. A full-size viewer (←/→ to browse) is available any time by clicking an image tile.
+- **Previews on demand**: off by default (fast, and nothing is loaded until you ask). Turn them on for all groups with the global **Previews** switch (remembered between sessions) or per group with the card's **Previews** switch. Photos use the small thumbnail embedded by the camera when there is one (fast in big photo folders, and the only preview for HEIC and RAW files); PDFs show their first page (with `pdftoppm` installed) and other documents the first lines of their text. Previews load only as tiles scroll into view. A full-size viewer (←/→ to browse) is available any time by clicking an image tile.
 - **Side-by-side comparison**: for "join existing folder" proposals, the files already in that folder are shown under the files to move.
 - **Destination folder**: type the path, or click **Browse…** to pick a folder with the system dialog. Only folders inside the chosen folder are accepted.
 - **Collapsible cards** with a one-line summary ("5 files → Photos/Rome") when collapsed; **Expand / Collapse** all from the toolbar. With more than 12 groups, cards start collapsed so the list is easy to scan.
@@ -74,6 +75,14 @@ sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
 ```
 
 For other distributions see [Tauri prerequisites](https://tauri.app/start/prerequisites/).
+
+Optional, for OCR and PDF page previews (detected at runtime; the app works without them):
+
+```bash
+sudo apt install tesseract-ocr tesseract-ocr-ita poppler-utils   # add tesseract-ocr-<lang> per language
+```
+
+On macOS: `brew install tesseract tesseract-lang poppler`. On Windows, install Tesseract and poppler and put both on `PATH`.
 
 The Tauri CLI is only needed to build installers (`cargo install tauri-cli --version '^2' --locked`).
 
@@ -122,7 +131,7 @@ cargo test
 2. **Adjust the settings** (optional):
    - **Similarity** (0.2–0.9, default 0.5): lower values make bigger, looser groups; higher values make smaller, stricter groups.
    - **Sort loose top-level files into type folders**: files directly in the chosen folder that are similar to nothing else go to `Documents/`, `Images/`, `Spreadsheets/`, …
-   - **Advanced**: a group joins an existing folder when that folder holds at least *X%* of the group (default 50) and the group is at least *Y%* of that folder (default 33); new folders of at least *N* files (default 15) spanning several years get year subfolders; **Ignore** takes comma-separated name patterns (`*` and `?`, case-insensitive) matched against file and folder names. **Reset** restores the defaults.
+   - **Advanced**: a group joins an existing folder when that folder holds at least *X%* of the group (default 50) and the group is at least *Y%* of that folder (default 33); new folders of at least *N* files (default 15) spanning several years get year subfolders; **Read text from scans and photos (OCR, slow)** runs `tesseract` on images and on PDFs with no text layer (first 2 pages), in every language installed; results are cached, so only new files are slow next time. **Ignore** takes comma-separated name patterns (`*` and `?`, case-insensitive) matched against file and folder names. **Reset** restores the defaults.
 3. **Analyze**: the folder is scanned in three stages: count files, read names & contents, group similar files. On large folders a progress bar shows the current stage and percentage; **Cancel** stops the scan without changing anything.
 4. **Review the proposals.** Each card is one group and shows:
    - its name (the most typical words in the group, e.g. *Invoice Enel*), and a switch to include or skip the whole group
@@ -156,7 +165,7 @@ target/release/organize-cli apply ~/Downloads --ignore '*.tmp' --sim 0.6
 target/release/organize-cli undo ~/Downloads                 # repeat to go further back
 ```
 
-Options: `--sim`, `--no-loose`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C leaves the files moved so far without an undo log.
+Options: `--sim`, `--no-loose`, `--ocr`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C leaves the files moved so far without an undo log.
 
 ### What gets scanned
 
@@ -199,13 +208,13 @@ ui/
 ## Limitations
 
 - **Lexical, not semantic.** Files are similar only if they share words. "bill" and "invoice", or files in different languages, won't match.
-- **Scanned PDFs / images of text** have no text layer, so they are grouped by name only (no OCR).
+- **OCR is optional and slow.** Without `tesseract`, scans and photos of documents are grouped by name only. With it, each image or scanned PDF takes about a second (first 2 pages only, 30 s limit per file), and every photo in the folder is OCR'd once, so leave it off for big photo folders.
 - **Deleted files can't be undone in the app.** "Undo last apply" only reverses moves. Trashed files must be restored from the system Trash, which on Linux may not work for files on some removable or network drives.
 - **Browse… cannot create folders reliably on every platform.** Some system dialogs offer "New folder", others don't. To create a new folder, type its name in the path field (it's created on apply).
 - **Progress is per file, not per byte.** One huge or awkward PDF can hold the bar still for a while, and during grouping the bar speeds up towards the end of each file type.
 - **Scale:** clustering compares every pair of files within a type family. Above 6,000 files of one type it falls back to grouping files whose names contain exactly the same words (weaker grouping).
 - **PDF text extraction is best-effort.** Some PDFs (unusual fonts, broken content streams) can't be read by `pdf-extract`. The app then retries with `lopdf` on the first 2 pages, and if that fails too, groups the file by name only. Each PDF gets 10 seconds; past that it is grouped by name (the stuck parser keeps running in the background until it finishes).
-- **Previews**: JPEG, TIFF, HEIC and RAW photos use their embedded EXIF thumbnail (small, and not rotated by the EXIF orientation); HEIC/RAW files without one show a type badge. PNG, GIF, WebP and similar are shown full size, scaled down. Documents show a text snippet, not a picture of the page.
+- **Previews**: JPEG, TIFF, HEIC and RAW photos use their embedded EXIF thumbnail (small, and not rotated by the EXIF orientation); HEIC/RAW files without one show a type badge. PNG, GIF, WebP and similar are shown full size, scaled down. PDFs show their rendered first page when `pdftoppm` (poppler) is installed; other documents, and PDFs without it, show a text snippet.
 - **Only the top 3 words** form a group's label; labels can be odd for mixed groups (just edit the target).
 - **Content formats:** XLSX reads only shared strings (not numbers or formulas). EML decodes base64, quoted-printable and encoded subjects, but non-Western charsets other than UTF-8 (e.g. Cyrillic ISO-8859-5) are read as Latin-1.
 - **Undo only covers moves made by the app.** If files are changed by other programs between apply and undo, those entries are reported and kept for retry.
@@ -214,9 +223,8 @@ ui/
 ## Possible next steps
 
 - **Semantic grouping:** an offline embedding model (e.g. the `fastembed` crate, ~80 MB ONNX model) so documents about the same topic group together even with different wording or language.
-- **OCR** for scanned PDFs and photos of documents (Tesseract).
 - **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
-- **More previews:** rendered first-page PDF thumbnails, and full-size HEIC/RAW decoding.
+- **More previews:** full-size HEIC/RAW decoding.
 - **Custom type families** (which extensions count as documents, images, …).
 - **Rules & watch mode:** save accepted decisions as rules ("PDFs with *enel* go to `Docs/Invoices`") and apply them automatically to new files in `Downloads`.
 - **Scale:** approximate nearest-neighbour or MinHash blocking for folders with tens of thousands of files.

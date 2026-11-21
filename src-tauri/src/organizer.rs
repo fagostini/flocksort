@@ -19,7 +19,7 @@ const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
 const UNDO_PREFIX: &str = ".organize-undo-";
 const CACHE_FILE: &str = ".organize-cache.json";
 /// Bump when text extraction changes, so old cached words are re-read.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 const NAME_STOP: &[&str] = &[
     "copy", "copia", "final", "finale", "new", "nuovo", "old", "draft", "bozza", "the", "and", "for",
@@ -478,6 +478,107 @@ pub fn exif_thumbnail(root: &Path, rel: &str) -> Option<Vec<u8>> {
     jpeg.starts_with(&[0xFF, 0xD8]).then(|| jpeg.to_vec())
 }
 
+// ---------- OCR & PDF rendering via optional external commands ----------
+
+/// Extensions worth OCR-ing: images tesseract reads, and PDFs without a text layer.
+const OCR_EXT: &[&str] = &["pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp"];
+const OCR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Installed tesseract languages joined for `-l` (e.g. "eng+ita"), or None without tesseract.
+pub fn ocr_langs() -> Option<&'static str> {
+    static LANGS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LANGS
+        .get_or_init(|| {
+            let out = std::process::Command::new("tesseract").arg("--list-langs").output().ok()?;
+            let list = String::from_utf8_lossy(&out.stdout);
+            let langs: Vec<&str> = list.lines().skip(1).map(str::trim).filter(|l| !l.is_empty() && !matches!(*l, "osd" | "equ" | "snum")).collect();
+            (out.status.success() && !langs.is_empty()).then(|| langs.join("+"))
+        })
+        .as_deref()
+}
+
+/// Whether `pdftoppm` (poppler) is installed: PDF page rendering for OCR and thumbnails.
+pub fn has_pdftoppm() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::process::Command::new("pdftoppm").arg("-v").output().is_ok())
+}
+
+/// Run a command, killing it after `timeout`. Returns stdout on success.
+// ponytail: stdout is read after exit, so output over the pipe buffer (~64 KB) would stall until the
+// timeout; fine for 1-2 OCR'd pages. Read it on a thread if that ever matters.
+fn run_with_timeout(cmd: &mut std::process::Command, timeout: std::time::Duration) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let end = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => {
+                let mut out = Vec::new();
+                child.stdout.take()?.read_to_end(&mut out).ok()?;
+                return status.success().then_some(out);
+            }
+            None if std::time::Instant::now() >= end => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Fresh, empty scratch folder for rendered pages; removed by the caller.
+fn scratch_dir() -> Option<PathBuf> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let d = std::env::temp_dir().join(format!("organize-{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
+    fs::create_dir_all(&d).ok()?;
+    Some(d)
+}
+
+/// Render PDF pages `first..=last` as PNGs into `dir` (pdftoppm names them prefix-N.png).
+fn render_pdf(pdf: &Path, dir: &Path, first: u32, last: u32, args: &[&str]) -> Vec<PathBuf> {
+    let mut cmd = std::process::Command::new("pdftoppm");
+    cmd.args(["-png", "-f", &first.to_string(), "-l", &last.to_string()]).args(args).arg(pdf).arg(dir.join("p"));
+    if run_with_timeout(&mut cmd, OCR_TIMEOUT).is_none() {
+        return Vec::new();
+    }
+    let mut pages: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    pages.sort();
+    pages
+}
+
+/// OCR text of an image, or of the first 2 pages of a PDF.
+fn ocr_text(path: &Path, ext: &str) -> Option<String> {
+    let langs = ocr_langs()?;
+    let ocr = |img: &Path| {
+        let mut cmd = std::process::Command::new("tesseract");
+        cmd.arg(img).arg("stdout").args(["-l", langs]);
+        run_with_timeout(&mut cmd, OCR_TIMEOUT).map(|o| String::from_utf8_lossy(&o).into_owned())
+    };
+    if ext != "pdf" {
+        return ocr(path).filter(|t| !t.trim().is_empty());
+    }
+    if !has_pdftoppm() {
+        return None;
+    }
+    let dir = scratch_dir()?;
+    let text: String = render_pdf(path, &dir, 1, 2, &["-r", "200", "-gray"]).iter().filter_map(|p| ocr(p)).collect::<Vec<_>>().join("\n");
+    let _ = fs::remove_dir_all(&dir);
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// First page of a PDF rendered as a small PNG (needs pdftoppm).
+pub fn pdf_thumbnail(root: &Path, rel: &str) -> Option<Vec<u8>> {
+    let path = root.join(safe_rel(rel, false).ok()?);
+    if !has_pdftoppm() || !path.is_file() {
+        return None;
+    }
+    let dir = scratch_dir()?;
+    let png = render_pdf(&path, &dir, 1, 1, &["-scale-to", "320"]).first().and_then(|p| fs::read(p).ok());
+    let _ = fs::remove_dir_all(&dir);
+    png
+}
+
 /// Unix seconds -> calendar year (Howard Hinnant's civil_from_days).
 fn year_from_unix(secs: i64) -> i64 {
     let z = secs.div_euclid(86_400) + 719_468;
@@ -512,11 +613,13 @@ pub struct Opts {
     pub year_split_min: usize,
     /// Glob patterns (`*`, `?`, case-insensitive) for file or folder names to skip.
     pub ignore: Vec<String>,
+    /// OCR images and PDFs without a text layer (needs the `tesseract` command; slow).
+    pub ocr: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { min_sim: 0.5, singletons: true, home_share: 0.5, folder_share: 1.0 / 3.0, year_split_min: 15, ignore: Vec::new() }
+        Opts { min_sim: 0.5, singletons: true, home_share: 0.5, folder_share: 1.0 / 3.0, year_split_min: 15, ignore: Vec::new(), ocr: false }
     }
 }
 
@@ -553,7 +656,8 @@ pub const CANCELLED: &str = "cancelled";
 #[derive(Serialize, Deserialize, Default)]
 struct Cache {
     version: u32,
-    files: HashMap<String, (Option<i64>, Vec<String>)>,
+    /// (EXIF year, content words, OCR was tried)
+    files: HashMap<String, (Option<i64>, Vec<String>, bool)>,
 }
 
 fn load_cache(root: &Path) -> Cache {
@@ -564,12 +668,12 @@ fn load_cache(root: &Path) -> Cache {
         .unwrap_or_default()
 }
 
-fn scan(root: &Path, ignore: &[String], progress: Progress, cancel: &AtomicBool) -> Result<Vec<FileInfo>, String> {
+fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Result<Vec<FileInfo>, String> {
     // Pass 1: list files (cheap) so pass 2 can report a real percentage.
     let mut entries = Vec::new();
     let walker = WalkDir::new(root).into_iter().filter_entry(|e| {
         let n = e.file_name().to_string_lossy();
-        e.depth() == 0 || !(skipped(e.file_name()) || ignore.iter().any(|p| glob(p, &n)))
+        e.depth() == 0 || !(skipped(e.file_name()) || opts.ignore.iter().any(|p| glob(p, &n)))
     });
     for e in walker.flatten() {
         if cancel.load(Relaxed) {
@@ -603,16 +707,23 @@ fn scan(root: &Path, ignore: &[String], progress: Progress, cancel: &AtomicBool)
         let mtime = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok());
         let mtime_year = mtime.map(|d| year_from_unix(d.as_secs() as i64));
         let key = mtime.map(|d| format!("{}|{size}|{}", e.file_name().to_string_lossy(), d.as_nanos()));
-        let (exif, content) = match key.as_ref().and_then(|k| old.files.remove(k)) {
-            Some(hit) => hit,
-            None => {
+        // OCR only files that still have no words and weren't OCR'd before.
+        let want_ocr = opts.ocr && OCR_EXT.contains(&ext.as_str()) && ocr_langs().is_some();
+        let cached = key.as_ref().and_then(|k| old.files.remove(k));
+        let (exif, content, ocr_done) = match cached {
+            Some(hit) if !(want_ocr && hit.1.is_empty() && !hit.2) => hit,
+            _ => {
                 misses += 1;
                 let exif = if fam == "Images" { exif_year(path) } else { None };
-                (exif, extract_text(path, &ext, size).map(|t| content_tokens(&t)).unwrap_or_default())
+                let mut words = extract_text(path, &ext, size).map(|t| content_tokens(&t)).unwrap_or_default();
+                if want_ocr && words.is_empty() {
+                    words = ocr_text(path, &ext).map(|t| content_tokens(&t)).unwrap_or_default();
+                }
+                (exif, words, want_ocr)
             }
         };
         if let Some(k) = key {
-            fresh.files.insert(k, (exif, content.clone()));
+            fresh.files.insert(k, (exif, content.clone(), ocr_done));
         }
         let year = exif.or(mtime_year);
         files.push(FileInfo {
@@ -787,7 +898,7 @@ pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool
     if !root.is_dir() {
         return Err(format!("{} is not a folder", root.display()));
     }
-    let files = scan(root, &opts.ignore, progress, cancel)?;
+    let files = scan(root, opts, progress, cancel)?;
     progress("grouping", 0, files.len());
     let names: Vec<_> = files.iter().map(|f| &f.name_tokens).collect();
     let contents: Vec<_> = files.iter().map(|f| &f.content_tokens).collect();
@@ -1230,6 +1341,44 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Needs tesseract + pdftoppm + ImageMagick `convert`; skipped (passes) when they're missing.
+    #[test]
+    fn ocr_reads_scans_when_enabled() {
+        if ocr_langs().is_none() || !has_pdftoppm() {
+            eprintln!("tesseract/pdftoppm not installed: skipping");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("organize-ocr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let made = std::process::Command::new("convert")
+            .current_dir(&root)
+            .args(["-size", "1400x400", "xc:white", "-pointsize", "60", "-fill", "black",
+                   "-annotate", "+60+150", "Electricity invoice", "-annotate", "+60+280", "Total amount due", "scan.png"])
+            .status()
+            .is_ok_and(|s| s.success())
+            && std::process::Command::new("convert").current_dir(&root).args(["scan.png", "scan.pdf"]).status().is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("ImageMagick convert not available: skipping");
+            return;
+        }
+        let go = AtomicBool::new(false);
+        let words = |o: &Opts| {
+            let mut f = scan(&root, o, &|_, _, _| {}, &go).unwrap();
+            f.sort_by(|a, b| a.rel.cmp(&b.rel));
+            f.into_iter().map(|f| (f.rel, f.content_tokens)).collect::<Vec<_>>()
+        };
+        assert!(words(&Opts::default()).iter().all(|(_, w)| w.is_empty()), "no OCR unless enabled");
+        let on = words(&Opts { ocr: true, ..Opts::default() });
+        for (rel, w) in &on {
+            assert!(w.contains(&"electricity".to_string()) && w.contains(&"invoice".to_string()), "{rel}: {w:?}");
+        }
+        assert_eq!(on, words(&Opts { ocr: true, ..Opts::default() }), "cached result is reused");
+        let png = pdf_thumbnail(&root, "scan.pdf").unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn settings_change_grouping() {
         assert!(glob("*.TMP", "a.tmp") && glob("backup*", "Backup 2024") && glob("?.txt", "a.txt"));
@@ -1288,7 +1437,7 @@ mod tests {
         fs::create_dir_all(root.join("a")).unwrap();
         fs::write(root.join("a/notes.txt"), "shopping list milk").unwrap();
         let go = AtomicBool::new(false);
-        let words = |r: &Path| scan(r, &[], &|_, _, _| {}, &go).unwrap()[0].content_tokens.clone();
+        let words = |r: &Path| scan(r, &Opts::default(), &|_, _, _| {}, &go).unwrap()[0].content_tokens.clone();
         assert_eq!(words(&root), ["shopping", "list", "milk"]);
 
         // Plant a marker in the cache: a second scan must use it instead of re-reading.

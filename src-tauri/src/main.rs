@@ -108,11 +108,24 @@ async fn snippet(root: String, rel: String) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || organizer::snippet(Path::new(&root), &rel, 280)).await.ok().flatten()
 }
 
-/// Embedded EXIF thumbnail as raw JPEG bytes; empty if the photo has none.
+/// Small preview image bytes: a PDF's first page (PNG, needs pdftoppm) or a photo's embedded
+/// EXIF thumbnail (JPEG). Empty if there is none.
 #[tauri::command]
 async fn thumb(root: String, rel: String) -> tauri::ipc::Response {
-    let jpeg = tauri::async_runtime::spawn_blocking(move || organizer::exif_thumbnail(Path::new(&root), &rel)).await.ok().flatten();
-    tauri::ipc::Response::new(jpeg.unwrap_or_default())
+    let img = tauri::async_runtime::spawn_blocking(move || {
+        let root = Path::new(&root);
+        if rel.to_lowercase().ends_with(".pdf") { organizer::pdf_thumbnail(root, &rel) } else { organizer::exif_thumbnail(root, &rel) }
+    })
+    .await
+    .ok()
+    .flatten();
+    tauri::ipc::Response::new(img.unwrap_or_default())
+}
+
+/// Which optional external tools are installed (OCR, PDF page rendering).
+#[tauri::command]
+fn tools() -> serde_json::Value {
+    serde_json::json!({ "ocr": organizer::ocr_langs(), "pdf": organizer::has_pdftoppm() })
 }
 
 #[tauri::command]
@@ -134,7 +147,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Cancel::default())
-        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb])
+        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb, tools])
         .run(tauri::generate_context!())
         .expect("error while running Organize");
 }
