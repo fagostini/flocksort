@@ -97,6 +97,10 @@ input[type=range] { accent-color: var(--accent); width: 170px; }
 .adv { display: flex; gap: 8px; align-items: center; white-space: nowrap; }
 .adv.grow { flex: 1; min-width: 240px; }
 .adv.check { min-height: 0; }
+.remember { display: flex; gap: 8px; align-items: center; margin-top: 10px; cursor: pointer; }
+.rules { margin-top: 12px; }
+.rules ul { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.rules li { display: flex; gap: 12px; align-items: center; justify-content: space-between; max-width: 640px; }
 .model-row { flex-basis: 100%; flex-wrap: wrap; white-space: normal; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }
 .thumb img.page { object-fit: contain; object-position: top; background: #fff; }
 .adv.grow input { flex: 1; }
@@ -155,8 +159,9 @@ input[type=range] { accent-color: var(--accent); width: 170px; }
 .card.collapsed { padding-bottom: 14px; }
 .card.kind-existing, .chip.kind-existing { --k: var(--existing); --k-soft: var(--existing-soft); }
 .card.kind-new, .chip.kind-new { --k: var(--new); --k-soft: var(--new-soft); }
+.card.kind-rule, .chip.kind-rule { --k: var(--accent); --k-soft: color-mix(in srgb, var(--accent) 14%, transparent); }
 .card.kind-type, .chip.kind-type { --k: var(--type); --k-soft: var(--type-soft); }
-.chip.kind-existing::before, .chip.kind-new::before, .chip.kind-type::before {
+.chip.kind-existing::before, .chip.kind-new::before, .chip.kind-type::before, .chip.kind-rule::before {
   content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--k); margin-left: -4px; }
 .card.off { opacity: .6; }
 .card.off::before { background: var(--line-strong); }

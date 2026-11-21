@@ -37,6 +37,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - **Collapsible cards** with a one-line summary ("5 files → Photos/Rome") when collapsed; **Expand / Collapse** all from the toolbar. With more than 12 groups, cards start collapsed so the list is easy to scan.
 - Per-file **Move / Keep / Delete** choice, **Set all** per group, per-group on/off switch, bulk include/skip, and filter chips by proposal type.
 - **Edit groups**: drag a file onto another card to move it there, or use the file's **Group…** menu (keyboard-friendly), which also offers **New group** to split it off. **Merge into…** on a card moves all its files into another group. Moved files go into the destination group's folder.
+- **Rules**: tick **Remember** on a group and, after you apply, files of that type whose names contain the same words (e.g. *invoice enel*) are proposed for that folder on every later Analyze, first and in their own *Matches your rule* cards. You still review everything. Rules live in the folder (`.organize-rules.json`); see or forget them under **Advanced**, or with `organize-cli rules`.
 - **Remembers kept files** per folder: files you chose to keep are pre-set to Keep on the next scan.
 - **Delete duplicates**: files already in the destination can be marked **Delete** too, e.g. after spotting a duplicate in the comparison row.
 - Running total at the bottom ("11 files will be moved into 4 folders · 1 file will be deleted") and a confirmation dialog with a before/after folder tree (files in and out per folder, folders to be created marked **new**) and, separately in red, every file to delete.
@@ -166,7 +167,7 @@ target/release/organize-cli apply ~/Downloads --ignore '*.tmp' --sim 0.6
 target/release/organize-cli undo ~/Downloads                 # repeat to go further back
 ```
 
-`organize-cli download-model` fetches the meaning model into the same folder the app uses. Options: `--sim`, `--no-loose`, `--ocr`, `--semantic`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C is safe: the files moved so far can be undone.
+`organize-cli download-model` fetches the meaning model into the same folder the app uses. `organize-cli rules <folder>` lists the folder's rules (`--forget <n>` deletes one); `plan` and `apply` follow them. Options: `--sim`, `--no-loose`, `--ocr`, `--semantic`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C is safe: the files moved so far can be undone.
 
 ### What gets scanned
 
@@ -227,6 +228,6 @@ ui/
 - **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
 - **More previews:** full-size HEIC/RAW decoding.
 - **Custom type families** (which extensions count as documents, images, …).
-- **Rules & watch mode:** save accepted decisions as rules ("PDFs with *enel* go to `Docs/Invoices`") and apply them automatically to new files in `Downloads`.
+- **Watch mode:** apply saved rules automatically to new files arriving in `Downloads` (rules exist; today they only propose).
 - **Scale:** approximate nearest-neighbour or MinHash blocking for folders with tens of thousands of files.
 - **Signed installers** (macOS notarisation, Windows code signing) and auto-update.

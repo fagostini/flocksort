@@ -47,6 +47,10 @@
     <button id="analyze" class="primary big" disabled>Analyze</button>
     <details class="advanced">
       <summary class="field-label">Advanced</summary>
+      <div id="rules" class="rules" hidden>
+        <span class="small muted">Rules for this folder (matching files are proposed first):</span>
+        <ul id="rules-list"></ul>
+      </div>
       <div class="adv-row">
         <label class="adv">Existing folder holds at least
           <input id="home-share" type="number" min="10" max="100" step="5" value="50">% of the group</label>

@@ -4,11 +4,13 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 const USAGE: &str = "usage: organize-cli <plan|apply|undo> <folder> [options]
+       organize-cli rules <folder> [--forget <n>]
        organize-cli download-model
 
   plan    show the proposals (changes nothing)
   apply   move every proposed file and write an undo log (never deletes)
   undo    reverse the last apply in <folder>; repeat to go further back
+  rules   list the folder's saved rules (made in the app); --forget <n> deletes rule n
   download-model   fetch the meaning model (~240 MB, once) used by --semantic
 
 options for plan / apply:
@@ -56,6 +58,21 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     let (Some(cmd), Some(root)) = (args.first(), args.get(1)) else { return Err(USAGE.into()) };
     let root = Path::new(root);
+    if cmd == "rules" {
+        let mut rules = organizer::load_rules(root);
+        if let Some(n) = args.get(2).filter(|a| *a == "--forget").and(args.get(3)) {
+            let i: usize = n.parse().ok().filter(|i| (1..=rules.len()).contains(i)).ok_or(format!("no rule {n}"))?;
+            rules.remove(i - 1);
+            organizer::save_rules(root, &rules)?;
+        }
+        if rules.is_empty() {
+            println!("No rules in this folder. Tick \"Remember\" on a group in the app to make one.");
+        }
+        for (i, r) in rules.iter().enumerate() {
+            println!("{}. {} with \"{}\" in the name -> {}/", i + 1, r.family, r.words.join(" "), r.target);
+        }
+        return Ok(());
+    }
     let (mut opts, mut json) = (Opts::default(), false);
     let mut it = args[2..].iter();
     while let Some(a) = it.next() {

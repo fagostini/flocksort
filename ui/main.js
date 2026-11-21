@@ -11,6 +11,7 @@ const ICONS = {
   folder: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/>',
   existing: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/><path d="M8 13h7m-2.5-2.5L15 13l-2.5 2.5"/>',
   new: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/><path d="M12 10v6m-3-3h6"/>',
+  rule: '<path d="M7 3.5h10a1 1 0 0 1 1 1V21l-6-4-6 4V4.5a1 1 0 0 1 1-1Z"/>',
   type: '<rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/>',
   undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
   trash: '<path d="M4 7h16M10 11v6m4-6v6M9 7V4.5h6V7M6 7l1 12.5h10L18 7"/>',
@@ -33,6 +34,7 @@ function icon(name, cls = "") {
 document.querySelectorAll("[data-icon]").forEach((e) => e.replaceChildren(icon(e.dataset.icon)));
 
 const KIND = {
+  rule: { name: "Matches your rule", tag: "your rule" },
   existing: { name: "Join existing folder", tag: "existing folder" },
   new: { name: "New folder", tag: "new folder" },
   type: { name: "Sort by type", tag: "type folder" },
@@ -287,7 +289,24 @@ $("pick").onclick = async () => {
 };
 
 async function refreshUndo() {
+  refreshRules(); // folder-level state, refreshed whenever the folder or its contents change
   $("undo").disabled = !root || !(await invoke("can_undo", { root }));
+}
+
+// ---------- rules (saved in the folder as .organize-rules.json) ----------
+let rules = [];
+async function refreshRules() {
+  rules = root ? await invoke("rules", { root }).catch(() => []) : [];
+  $("rules").hidden = !rules.length;
+  $("rules-list").replaceChildren(...rules.map((r, i) => {
+    const forget = el("button", { type: "button", className: "small", textContent: "Forget",
+      attrs: { "aria-label": `Forget rule ${r.words.join(" ")}` } });
+    forget.onclick = async () => {
+      await invoke("set_rules", { root, rules: rules.filter((_, j) => j !== i) }).catch((e) => setStatus(`${e}`, true));
+      refreshRules();
+    };
+    return el("li", {}, el("span", { textContent: `${r.family} named “${r.words.join(" ")}” → ${r.target || "top folder"}` }), forget);
+  }));
 }
 
 function clearResults(message) {
@@ -513,7 +532,15 @@ function renderCard(g) {
         el("div", { className: "tiles compact" }, ...refTiles.map((t) => t.node)))
     : null;
 
-  const body = el("div", { className: "card-body" }, ...[el("p", { className: "reason", textContent: g.reason }), plan, tools,
+  // Offer "remember" when the files share name words (that's what the rule will match).
+  let remember = null;
+  if (g.kind !== "rule" && g.rule_words.length) {
+    const box = el("input", { type: "checkbox", checked: !!g.remember });
+    box.onchange = () => { g.remember = box.checked; };
+    remember = el("label", { className: "remember small" }, box,
+      el("span", { textContent: `Remember: from now on, propose ${g.family.toLowerCase()} named like “${g.rule_words.join(" ")}” for this folder` }));
+  }
+  const body = el("div", { className: "card-body" }, ...[el("p", { className: "reason", textContent: g.reason }), plan, remember, tools,
     el("div", { className: "tiles" }, ...moveTiles.map((t) => t.node)), already].filter(Boolean));
   card.append(header, body);
 
@@ -679,7 +706,14 @@ $("confirm").onclose = async () => {
   setStatus("");
   busy("apply");
   try {
+    const newRules = groups.filter((g) => g.on && g.remember && g.files.some((f) => f.action === "move"))
+      .map((g) => ({ words: g.rule_words, family: g.family, target: g.target.trim() }));
     const r = await invoke("apply", { root, moves, trash });
+    if (newRules.length) {
+      await invoke("set_rules", { root, rules: [...rules, ...newRules] })
+        .catch((e) => setStatus(`Could not save the rule: ${e}`, true));
+      refreshRules();
+    }
     clearResults();
     const done = [r.moved && `moved ${plural(r.moved, "file")}`, r.trashed && `sent ${plural(r.trashed, "file")} to the Trash`].filter(Boolean).join(" and ") || "nothing changed";
     const tail = [

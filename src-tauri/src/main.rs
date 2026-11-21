@@ -143,6 +143,16 @@ async fn download_model(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn rules(root: String) -> Vec<organizer::Rule> {
+    organizer::load_rules(Path::new(&root))
+}
+
+#[tauri::command]
+fn set_rules(root: String, rules: Vec<organizer::Rule>) -> Result<(), String> {
+    organizer::save_rules(Path::new(&root), &rules)
+}
+
+#[tauri::command]
 fn cancel(cancel: State<Cancel>) {
     cancel.0.store(true, Relaxed);
 }
@@ -161,7 +171,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Cancel::default())
-        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb, tools, download_model])
+        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb, tools, download_model, rules, set_rules])
         .run(tauri::generate_context!())
         .expect("error while running Organize");
 }

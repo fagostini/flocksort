@@ -61,6 +61,8 @@ pub struct Group {
     pub files: Vec<FileMove>,
     /// Group members already in the target (sample), shown in the UI for comparison.
     pub already: Vec<String>,
+    /// Name words every file in the group shares: what a rule saved from this group matches.
+    pub rule_words: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -864,6 +866,63 @@ fn embed_missing(files: &mut [FileInfo], keys: &[Option<String>], cache: &mut Ca
     Ok(todo.len())
 }
 
+// ---------- rules: saved "files named like this go there" decisions ----------
+
+const RULES_FILE: &str = ".organize-rules.json";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Rule {
+    /// Name words a file must all have (as produced by `name_tokens`).
+    pub words: Vec<String>,
+    /// Type family the file must belong to ("Documents", "Images", ...).
+    pub family: String,
+    /// Destination folder, relative to the chosen folder.
+    pub target: String,
+}
+
+impl Rule {
+    fn matches(&self, family: &str, name: &[String]) -> bool {
+        self.family == family && !self.words.is_empty() && self.words.iter().all(|w| name.contains(w))
+    }
+}
+
+/// Rules saved in the chosen folder (shared by the app and the CLI). Missing or unreadable = none.
+pub fn load_rules(root: &Path) -> Vec<Rule> {
+    fs::read(root.join(RULES_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Replace the folder's rules. Targets must stay inside the folder; empty word lists are dropped,
+/// and a later rule with the same words and family replaces an earlier one.
+pub fn save_rules(root: &Path, rules: &[Rule]) -> Result<(), String> {
+    let mut out: Vec<Rule> = Vec::new();
+    for r in rules {
+        let words: Vec<String> = r.words.iter().map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
+        if words.is_empty() {
+            continue;
+        }
+        let target = safe_rel(&r.target, true)?.to_string_lossy().replace('\\', "/");
+        out.retain(|o| !(o.words == words && o.family == r.family));
+        out.push(Rule { words, family: r.family.clone(), target });
+    }
+    let path = root.join(RULES_FILE);
+    if out.is_empty() {
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    fs::write(path, serde_json::to_vec_pretty(&out).unwrap()).map_err(|e| e.to_string())
+}
+
+fn where_(dir: &str) -> &str {
+    if dir.is_empty() { "the top folder" } else { dir }
+}
+
+fn title_case(words: &[String]) -> String {
+    let cap = |w: &String| w.chars().next().map(|c| c.to_uppercase().chain(w.chars().skip(1)).collect()).unwrap_or_default();
+    words.iter().map(cap).collect::<Vec<String>>().join(" ")
+}
+
 // ---------- vectors & clustering ----------
 
 /// Sparse vector sorted by term id, L2-normalised.
@@ -1039,14 +1098,36 @@ pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool
     let emb = files.iter().map(|f| f.embedding.clone().filter(|_| opts.semantic)).collect();
     let model = Model { name, content, name_vocab, content_vocab, emb };
 
+    // Files a saved rule matches go straight to its folder and skip clustering.
+    let rules = load_rules(root);
+    let mut ruled: Vec<Vec<FileMove>> = vec![Vec::new(); rules.len()];
     let mut by_family: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut dir_total: HashMap<&str, usize> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
-        by_family.entry(f.family).or_default().push(i);
         *dir_total.entry(&f.parent).or_default() += 1;
+        match rules.iter().position(|r| r.matches(f.family, &f.name_tokens)) {
+            Some(r) if f.parent != rules[r].target => ruled[r].push(FileMove { src: f.rel.clone(), sub: String::new() }),
+            Some(_) => {} // already where its rule wants it
+            None => by_family.entry(f.family).or_default().push(i),
+        }
     }
+    let mut groups: Vec<Group> = rules
+        .iter()
+        .zip(ruled)
+        .filter(|(_, mv)| !mv.is_empty())
+        .map(|(r, mv)| Group {
+            label: title_case(&r.words),
+            kind: "rule".into(),
+            target: r.target.clone(),
+            reason: format!("Your rule: {} with \u{201c}{}\u{201d} in the name go to {}", r.family.to_lowercase(), r.words.join(" "), where_(&r.target)),
+            score: 0.0,
+            family: r.family.clone(),
+            files: mv,
+            already: Vec::new(),
+            rule_words: r.words.clone(),
+        })
+        .collect();
 
-    let mut groups = Vec::new();
     let mut loose: BTreeMap<&str, Vec<FileMove>> = BTreeMap::new();
     let mut grouped = 0; // files of already-finished families, for the progress bar
     for (fam, idx) in by_family {
@@ -1090,9 +1171,21 @@ pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool
             family: fam.to_string(),
             files: mv,
             already: Vec::new(),
+            rule_words: Vec::new(),
         });
     }
-    let rank = |k: &str| match k { "existing" => 0, "new" => 1, _ => 2 };
+    // Words shared by every file's name; a rule saved from the group matches files with all of them.
+    let tokens: HashMap<&str, &Vec<String>> = files.iter().map(|f| (f.rel.as_str(), &f.name_tokens)).collect();
+    for g in groups.iter_mut().filter(|g| g.kind != "rule" && g.kind != "type") {
+        let mut names = g.files.iter().map(|f| f.src.as_str()).chain(g.already.iter().map(String::as_str)).filter_map(|s| tokens.get(s));
+        let mut common: Vec<String> = names.next().map(|t| t.to_vec()).unwrap_or_default();
+        for t in names {
+            common.retain(|w| t.contains(w));
+        }
+        common.dedup();
+        g.rule_words = common;
+    }
+    let rank = |k: &str| match k { "rule" => 0, "existing" => 1, "new" => 2, _ => 3 };
     groups.sort_by(|a, b| rank(&a.kind).cmp(&rank(&b.kind)).then(b.score.total_cmp(&a.score)));
     Ok(groups)
 }
@@ -1144,6 +1237,7 @@ fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usiz
             family: fam.to_string(),
             files: mv,
             already: members.iter().filter(|&&m| files[m].parent == home).take(12).map(|&m| files[m].rel.clone()).collect(),
+            rule_words: Vec::new(),
         });
     }
 
@@ -1177,7 +1271,7 @@ fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usiz
     if by_year {
         reason += ", split by year";
     }
-    Some(Group { label, kind: "new".into(), target, reason, score, family: fam.to_string(), files: mv, already: Vec::new() })
+    Some(Group { label, kind: "new".into(), target, reason, score, family: fam.to_string(), files: mv, already: Vec::new(), rule_words: Vec::new() })
 }
 
 // ---------- apply / undo ----------
@@ -1607,6 +1701,38 @@ mod tests {
         let r = apply(&root, &[MoveReq { src: "a/1.txt".into(), dir: "a".into() }], &[], &|_, _, _| {}, &go);
         assert_eq!(r.moved, 0);
         assert!(latest_undo_log(&root).is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rules_send_matching_files_and_skip_clustering() {
+        let root = std::env::temp_dir().join(format!("organize-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for p in ["Docs/Invoices/Invoice_Enel_2023_11.pdf", "Downloads/Invoice_Enel_2024_01.pdf", "Downloads/invoice-enel-march.pdf",
+                  "Downloads/enel_contract.pdf", "Downloads/invoice_enel.jpg", "Downloads/a.mp3", "Downloads/b.zip"] {
+            let f = root.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "x").unwrap();
+        }
+        let go = AtomicBool::new(false);
+        let run = || analyze(&root, &Opts { singletons: false, ..Opts::default() }, &|_, _, _| {}, &go).unwrap();
+        // Without rules: the usual "join existing folder" group, offering its shared name words.
+        let before = run();
+        assert!(before.iter().any(|g| g.rule_words.contains(&"enel".to_string())), "{before:#?}");
+        assert!(save_rules(&root, &[Rule { words: vec!["x".into()], family: "Documents".into(), target: "../out".into() }]).is_err());
+        let rule = Rule { words: vec!["Invoice".into(), "enel".into()], family: "Documents".into(), target: "Docs/Invoices".into() };
+        save_rules(&root, &[rule.clone(), rule]).unwrap();
+        assert_eq!(load_rules(&root).len(), 1, "duplicates collapse");
+        let gs = run();
+        let r = gs.iter().find(|g| g.kind == "rule").expect("rule group");
+        assert_eq!(gs[0].kind, "rule", "rule groups come first");
+        let mut srcs: Vec<_> = r.files.iter().map(|f| f.src.as_str()).collect();
+        srcs.sort();
+        assert_eq!(srcs, ["Downloads/Invoice_Enel_2024_01.pdf", "Downloads/invoice-enel-march.pdf"], "not the contract, not the jpg");
+        assert!(r.label == "Invoice Enel" && r.target == "Docs/Invoices");
+        assert!(!gs.iter().any(|g| g.kind != "rule" && g.files.iter().any(|f| f.src.contains("nvoice") && f.src.ends_with(".pdf"))));
+        save_rules(&root, &[]).unwrap();
+        assert!(!root.join(RULES_FILE).exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
