@@ -19,7 +19,7 @@ const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
 const UNDO_PREFIX: &str = ".organize-undo-";
 const CACHE_FILE: &str = ".organize-cache.json";
 /// Bump when text extraction changes, so old cached words are re-read.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 const NAME_STOP: &[&str] = &[
     "copy", "copia", "final", "finale", "new", "nuovo", "old", "draft", "bozza", "the", "and", "for",
@@ -39,6 +39,7 @@ struct FileInfo {
     year: Option<i64>,
     name_tokens: Vec<String>,
     content_tokens: Vec<String>,
+    embedding: Option<Vec<f32>>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -615,11 +616,16 @@ pub struct Opts {
     pub ignore: Vec<String>,
     /// OCR images and PDFs without a text layer (needs the `tesseract` command; slow).
     pub ocr: bool,
+    /// Also compare files by meaning with the embedding model (must be downloaded first).
+    pub semantic: bool,
+    /// Where the embedding model lives; set by the app / CLI, not by the UI.
+    #[serde(skip)]
+    pub model_dir: Option<PathBuf>,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { min_sim: 0.5, singletons: true, home_share: 0.5, folder_share: 1.0 / 3.0, year_split_min: 15, ignore: Vec::new(), ocr: false }
+        Opts { min_sim: 0.5, singletons: true, home_share: 0.5, folder_share: 1.0 / 3.0, year_split_min: 15, ignore: Vec::new(), ocr: false, semantic: false, model_dir: None }
     }
 }
 
@@ -653,11 +659,14 @@ pub const CANCELLED: &str = "cancelled";
 /// "name|size|mtime" so it survives the file being moved by an apply.
 // ponytail: whole cache is one JSON file rewritten per scan (~3 KB per text file). Move to SQLite
 // if folders with 100k+ documents make it slow.
+type CacheEntry = (Option<i64>, Vec<String>, bool, Option<Vec<f32>>);
+
 #[derive(Serialize, Deserialize, Default)]
 struct Cache {
     version: u32,
-    /// (EXIF year, content words, OCR was tried)
-    files: HashMap<String, (Option<i64>, Vec<String>, bool)>,
+    /// (EXIF year, content words, OCR was tried, meaning embedding)
+    // ponytail: embeddings stored as JSON floats (~4 KB per file). Binary sidecar if caches get big.
+    files: HashMap<String, CacheEntry>,
 }
 
 fn load_cache(root: &Path) -> Cache {
@@ -691,6 +700,7 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
     let loaded = old.files.len();
     let mut fresh = Cache { version: CACHE_VERSION, files: HashMap::new() };
     let mut misses = 0;
+    let mut keys = Vec::with_capacity(total); // cache key per pushed file, for embeddings below
     for (i, e) in entries.iter().enumerate() {
         if cancel.load(Relaxed) {
             return Err(CANCELLED.into());
@@ -710,7 +720,7 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
         // OCR only files that still have no words and weren't OCR'd before.
         let want_ocr = opts.ocr && OCR_EXT.contains(&ext.as_str()) && ocr_langs().is_some();
         let cached = key.as_ref().and_then(|k| old.files.remove(k));
-        let (exif, content, ocr_done) = match cached {
+        let (exif, content, ocr_done, embedding) = match cached {
             Some(hit) if !(want_ocr && hit.1.is_empty() && !hit.2) => hit,
             _ => {
                 misses += 1;
@@ -719,12 +729,13 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
                 if want_ocr && words.is_empty() {
                     words = ocr_text(path, &ext).map(|t| content_tokens(&t)).unwrap_or_default();
                 }
-                (exif, words, want_ocr)
+                (exif, words, want_ocr, None)
             }
         };
-        if let Some(k) = key {
-            fresh.files.insert(k, (exif, content.clone(), ocr_done));
+        if let Some(k) = &key {
+            fresh.files.insert(k.clone(), (exif, content.clone(), ocr_done, embedding.clone()));
         }
+        keys.push(key);
         let year = exif.or(mtime_year);
         files.push(FileInfo {
             rel: rel.to_string(),
@@ -733,7 +744,11 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
             year,
             name_tokens: name_tokens(stem),
             content_tokens: content,
+            embedding,
         });
+    }
+    if opts.semantic {
+        misses += embed_missing(&mut files, &keys, &mut fresh, opts, progress, cancel)?;
     }
     // Rewrite only if something changed. A read-only folder just means no cache.
     if misses > 0 || fresh.files.len() != loaded {
@@ -741,6 +756,73 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
     }
     progress("reading", total, total);
     Ok(files)
+}
+
+// ---------- meaning embeddings (optional; model downloaded once, on request) ----------
+
+const MODEL_READY: &str = "organize-model-ready";
+const EMBED_BATCH: usize = 32;
+const EMBED_WORDS: usize = 200;
+
+/// Raw cosine of this model -> the app's 0..1 similarity scale. Measured (semantic_calibration):
+/// unrelated topics score < 0.1, same topic in other words or languages 0.45-0.8.
+// ponytail: one global mapping; per-family calibration if some file types group too eagerly.
+const SEM_FLOOR: f32 = 0.1;
+const SEM_CEIL: f32 = 0.7;
+fn semantic_score(cos: f32) -> f32 {
+    ((cos - SEM_FLOOR) / (SEM_CEIL - SEM_FLOOR)).clamp(0.0, 1.0)
+}
+
+/// Whether the embedding model has been downloaded into `dir`.
+pub fn model_ready(dir: &Path) -> bool {
+    dir.join(MODEL_READY).is_file()
+}
+
+fn load_model(dir: &Path) -> Result<fastembed::TextEmbedding, String> {
+    let opts = fastembed::TextInitOptions::new(fastembed::EmbeddingModel::ParaphraseMLMiniLML12V2Q)
+        .with_cache_dir(dir.to_path_buf())
+        .with_show_download_progress(false);
+    fastembed::TextEmbedding::try_new(opts).map_err(|e| format!("could not load the meaning model: {e}"))
+}
+
+/// Download the model into `dir` (~220 MB) and check it loads. The app's only network access.
+pub fn download_model(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    load_model(dir)?;
+    fs::write(dir.join(MODEL_READY), "").map_err(|e| e.to_string())
+}
+
+/// Text the model sees: name words, then the first content words.
+fn embed_input(f: &FileInfo) -> String {
+    f.name_tokens.iter().chain(f.content_tokens.iter().take(EMBED_WORDS)).map(String::as_str).collect::<Vec<_>>().join(" ")
+}
+
+/// Embed files that have words but no cached embedding; returns how many were computed.
+fn embed_missing(files: &mut [FileInfo], keys: &[Option<String>], cache: &mut Cache, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Result<usize, String> {
+    let todo: Vec<usize> = (0..files.len()).filter(|&i| files[i].embedding.is_none() && !embed_input(&files[i]).is_empty()).collect();
+    if todo.is_empty() {
+        return Ok(0);
+    }
+    let dir = opts.model_dir.as_deref().filter(|d| model_ready(d)).ok_or("The meaning model isn't downloaded yet")?;
+    let mut model = load_model(dir)?;
+    for (n, chunk) in todo.chunks(EMBED_BATCH).enumerate() {
+        if cancel.load(Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        progress("understanding", n * EMBED_BATCH, todo.len());
+        let texts: Vec<String> = chunk.iter().map(|&i| embed_input(&files[i])).collect();
+        let vecs = model.embed(texts, Some(EMBED_BATCH)).map_err(|e| e.to_string())?;
+        for (&i, mut v) in chunk.iter().zip(vecs) {
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+            v.iter_mut().for_each(|x| *x /= norm);
+            if let Some(entry) = keys[i].as_ref().and_then(|k| cache.files.get_mut(k)) {
+                entry.3 = Some(v.clone());
+            }
+            files[i].embedding = Some(v);
+        }
+    }
+    progress("understanding", todo.len(), todo.len());
+    Ok(todo.len())
 }
 
 // ---------- vectors & clustering ----------
@@ -808,11 +890,22 @@ struct Model {
     content: Vec<Vector>,
     name_vocab: Vec<String>,
     content_vocab: Vec<String>,
+    /// Unit-length meaning embeddings (semantic mode only).
+    emb: Vec<Option<Vec<f32>>>,
 }
 
 impl Model {
-    /// Blend of name and content similarity; uses whichever signals both files have.
+    /// Blend of name and content similarity; uses whichever signals both files have. In semantic
+    /// mode the meaning similarity can raise it (never lower it), so word matches still count.
     fn sim(&self, a: usize, b: usize) -> f32 {
+        let lexical = self.lexical_sim(a, b);
+        match (&self.emb[a], &self.emb[b]) {
+            (Some(x), Some(y)) => lexical.max(semantic_score(x.iter().zip(y).map(|(p, q)| p * q).sum())),
+            _ => lexical,
+        }
+    }
+
+    fn lexical_sim(&self, a: usize, b: usize) -> f32 {
         let has = |v: &Vec<Vector>| !v[a].is_empty() && !v[b].is_empty();
         match (has(&self.name), has(&self.content)) {
             (true, true) => 0.5 * (cosine(&self.name[a], &self.name[b]) + cosine(&self.content[a], &self.content[b])),
@@ -904,7 +997,8 @@ pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool
     let contents: Vec<_> = files.iter().map(|f| &f.content_tokens).collect();
     let (name, name_vocab) = vectorize(&names);
     let (content, content_vocab) = vectorize(&contents);
-    let model = Model { name, content, name_vocab, content_vocab };
+    let emb = files.iter().map(|f| f.embedding.clone().filter(|_| opts.semantic)).collect();
+    let model = Model { name, content, name_vocab, content_vocab, emb };
 
     let mut by_family: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut dir_total: HashMap<&str, usize> = HashMap::new();
@@ -985,7 +1079,8 @@ fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usiz
     }
     // Most populated folder; BTreeMap order makes ties deterministic.
     let (home, count) = per_dir.iter().fold(("", 0), |best, (d, c)| if *c > best.1 { (*d, *c) } else { best });
-    let label = model.label(members);
+    // Members linked only by meaning may share no words: fall back to the type family.
+    let label = Some(model.label(members)).filter(|l| !l.is_empty()).unwrap_or_else(|| fam.to_string());
     let score = avg_sim(members, model);
 
     // Home = a folder (not the root) holding most of the group, where the group is also a big
@@ -1013,7 +1108,7 @@ fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usiz
         });
     }
 
-    let name = if label.is_empty() { fam.to_string() } else { label.clone() };
+    let name = label.clone();
     let base = common_ancestor(per_dir.keys().copied());
     let target = if base.is_empty() { name } else { format!("{base}/{name}") };
     let years: HashSet<i64> = members.iter().filter_map(|&m| files[m].year).collect();
@@ -1376,6 +1471,56 @@ mod tests {
         assert_eq!(on, words(&Opts { ocr: true, ..Opts::default() }), "cached result is reused");
         let png = pdf_thumbnail(&root, "scan.pdf").unwrap();
         assert!(png.starts_with(b"\x89PNG"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Downloads the ~220 MB model into target/model on first run: `cargo test -- --ignored semantic`.
+    #[test]
+    #[ignore]
+    fn semantic_calibration() {
+        let dir = std::env::current_dir().unwrap().join("target/model-q");
+        download_model(&dir).unwrap();
+        let mut m = load_model(&dir).unwrap();
+        let pairs = [
+            ("electricity bill enel march total due", "bolletta luce enel marzo importo da pagare"),
+            ("invoice electricity supplier payment", "bill power company amount owed"),
+            ("holiday rome colosseum trip", "vacanza roma viaggio"),
+            ("curriculum vitae work experience education", "resume career skills employment history"),
+            ("electricity bill enel march total due", "holiday rome colosseum trip"),
+            ("invoice electricity supplier payment", "chocolate cake recipe flour sugar eggs"),
+            ("contratto affitto appartamento", "apartment rental lease agreement"),
+            ("quarterly budget forecast marketing", "concert ticket stadium row seat"),
+            ("tax return 2023 income", "dog vaccination veterinary record"),
+        ];
+        for (a, b) in pairs {
+            let v = m.embed(vec![a, b], None).unwrap();
+            let n = |x: &Vec<f32>| x.iter().map(|p| p * p).sum::<f32>().sqrt();
+            let cos = v[0].iter().zip(&v[1]).map(|(p, q)| p * q).sum::<f32>() / (n(&v[0]) * n(&v[1]));
+            eprintln!("{cos:.3} -> {:.3}  {a} | {b}", semantic_score(cos));
+        }
+        // End to end: an Italian and an English bill only group in semantic mode.
+        let root = std::env::temp_dir().join(format!("organize-sem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (p, body) in [
+            ("a/scansione_7.txt", "Bolletta luce Enel marzo importo da pagare entro il 15"),
+            ("b/doc_19.txt", "Electricity bill from the power company for March, total amount due"),
+            ("a/x.mp3", "x"), ("a/y.zip", "x"), ("b/z.mp4", "x"), ("b/w.xlsx", "x"),
+            ("c/notes_3.txt", "Recipe chocolate cake flour sugar eggs butter"),
+        ] {
+            let f = root.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, body).unwrap();
+        }
+        let go = AtomicBool::new(false);
+        let grouped = |semantic| {
+            let o = Opts { semantic, model_dir: Some(dir.clone()), singletons: false, ..Opts::default() };
+            analyze(&root, &o, &|_, _, _| {}, &go).unwrap().iter().map(|g| { let mut f: Vec<_> = g.files.iter().map(|f| f.src.clone()).collect(); f.sort(); f }).collect::<Vec<_>>()
+        };
+        assert!(grouped(false).is_empty());
+        assert_eq!(grouped(true), [["a/scansione_7.txt", "b/doc_19.txt"]]);
+        let o = Opts { semantic: true, model_dir: Some(dir.clone()), singletons: false, ..Opts::default() };
+        assert_eq!(analyze(&root, &o, &|_, _, _| {}, &go).unwrap()[0].label, "Documents", "no shared words: family name");
+        assert_eq!(grouped(true), [["a/scansione_7.txt", "b/doc_19.txt"]], "cached embeddings give the same result");
         fs::remove_dir_all(&root).unwrap();
     }
 

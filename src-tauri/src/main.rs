@@ -58,8 +58,9 @@ async fn pick_folder(app: AppHandle) -> Option<String> {
 }
 
 #[tauri::command]
-async fn analyze(app: AppHandle, cancel: State<'_, Cancel>, root: String, opts: organizer::Opts) -> Result<Vec<organizer::Group>, String> {
+async fn analyze(app: AppHandle, cancel: State<'_, Cancel>, root: String, mut opts: organizer::Opts) -> Result<Vec<organizer::Group>, String> {
     let stop = start(&cancel);
+    opts.model_dir = model_dir(&app).ok();
     blocking(app, move |p| organizer::analyze(Path::new(&root), &opts, p, &stop)).await
 }
 
@@ -122,10 +123,23 @@ async fn thumb(root: String, rel: String) -> tauri::ipc::Response {
     tauri::ipc::Response::new(img.unwrap_or_default())
 }
 
-/// Which optional external tools are installed (OCR, PDF page rendering).
+/// Which optional pieces are available: OCR, PDF page rendering, the meaning model.
 #[tauri::command]
-fn tools() -> serde_json::Value {
-    serde_json::json!({ "ocr": organizer::ocr_langs(), "pdf": organizer::has_pdftoppm() })
+fn tools(app: AppHandle) -> serde_json::Value {
+    let model = model_dir(&app).is_ok_and(|d| organizer::model_ready(&d));
+    serde_json::json!({ "ocr": organizer::ocr_langs(), "pdf": organizer::has_pdftoppm(), "model": model })
+}
+
+/// The embedding model lives in the app's data folder (shared with organize-cli).
+fn model_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map(|d| d.join("model")).map_err(|e| e.to_string())
+}
+
+/// Download the meaning model once, only when the user clicks "Download model".
+#[tauri::command]
+async fn download_model(app: AppHandle) -> Result<(), String> {
+    let dir = model_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || organizer::download_model(&dir)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -147,7 +161,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Cancel::default())
-        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb, tools])
+        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb, tools, download_model])
         .run(tauri::generate_context!())
         .expect("error while running Organize");
 }

@@ -4,10 +4,12 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 const USAGE: &str = "usage: organize-cli <plan|apply|undo> <folder> [options]
+       organize-cli download-model
 
   plan    show the proposals (changes nothing)
   apply   move every proposed file and write an undo log (never deletes)
   undo    reverse the last apply in <folder>; repeat to go further back
+  download-model   fetch the meaning model (~240 MB, once) used by --semantic
 
 options for plan / apply:
   --sim <0.2-0.9>        similarity threshold (default 0.5)
@@ -17,6 +19,7 @@ options for plan / apply:
   --year-split <n>       year subfolders for new folders of at least n files (default 15)
   --ignore <glob>        skip file/folder names matching, e.g. '*.tmp' (repeatable)
   --ocr                  read text from scans and photos with tesseract (slow)
+  --semantic             also group by meaning, across wording and languages (needs download-model)
   --json                 plan only: print the proposals as JSON";
 
 fn main() {
@@ -30,7 +33,27 @@ fn num<T: std::str::FromStr>(flag: &str, v: Option<&String>) -> Result<T, String
     v.and_then(|v| v.parse().ok()).ok_or(format!("{flag} needs a number\n\n{USAGE}"))
 }
 
+/// Same folder the desktop app uses: <data dir>/local.organize.app/model.
+fn model_dir() -> Option<std::path::PathBuf> {
+    let env = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let data = if cfg!(windows) {
+        env("APPDATA")?
+    } else if cfg!(target_os = "macos") {
+        env("HOME")?.join("Library/Application Support")
+    } else {
+        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share")))?
+    };
+    Some(data.join("local.organize.app/model"))
+}
+
 fn run(args: Vec<String>) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("download-model") {
+        let dir = model_dir().ok_or("can't find the user data folder")?;
+        eprintln!("Downloading the meaning model to {} (~240 MB, once)...", dir.display());
+        organizer::download_model(&dir)?;
+        println!("Model ready.");
+        return Ok(());
+    }
     let (Some(cmd), Some(root)) = (args.first(), args.get(1)) else { return Err(USAGE.into()) };
     let root = Path::new(root);
     let (mut opts, mut json) = (Opts::default(), false);
@@ -44,9 +67,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "--ignore" => opts.ignore.push(it.next().ok_or(format!("--ignore needs a pattern\n\n{USAGE}"))?.clone()),
             "--no-loose" => opts.singletons = false,
             "--ocr" => opts.ocr = true,
+            "--semantic" => opts.semantic = true,
             "--json" => json = true,
             _ => return Err(format!("unknown option {a}\n\n{USAGE}")),
         }
+    }
+    opts.model_dir = model_dir();
+    if opts.semantic && !opts.model_dir.as_deref().is_some_and(organizer::model_ready) {
+        return Err("--semantic needs the model: run `organize-cli download-model` first".into());
     }
     let quiet = |_: &str, _: usize, _: usize| {};
     // ponytail: no Ctrl-C handling; interrupting `apply` mid-way leaves moved files without an

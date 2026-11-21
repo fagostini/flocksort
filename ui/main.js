@@ -149,11 +149,11 @@ function previewSwitch(id, label) {
 
 // ---------- progress ----------
 const STAGE = {
-  counting: "Counting files", reading: "Reading files", grouping: "Grouping similar files",
+  counting: "Counting files", reading: "Reading files", understanding: "Understanding meaning", grouping: "Grouping similar files",
   trashing: "Moving files to Trash", moving: "Moving files", restoring: "Restoring files",
 };
 const FIRST = { analyze: "counting", apply: "moving", undo: "restoring" };
-const ORDER = ["counting", "reading", "grouping"];
+const ORDER = ["counting", "reading", "understanding", "grouping"];
 let busyTimer;
 
 /// job: "analyze" | "apply" | "undo". The panel shows only if the job takes > 0.4 s, so fast jobs don't flash it.
@@ -166,6 +166,7 @@ function busy(job) {
   }
   $("undo").disabled = true;
   $("stages").hidden = job !== "analyze";
+  document.querySelector('[data-stage="understanding"]').hidden = !analyzeOpts().semantic;
   $("cancel").disabled = false;
   $("cancel").textContent = "Cancel";
   setProgress({ stage: FIRST[job], done: 0, total: 0 });
@@ -206,7 +207,7 @@ $("sim").oninput = () => ($("simval").value = `${Math.round($("sim").value * 100
 const ADV = ["home-share", "folder-share", "year-split", "ignore"];
 const ADV_DEFAULT = Object.fromEntries(ADV.map((id) => [id, $(id).defaultValue]));
 const saveAdv = () => localStorage.setItem("advanced", JSON.stringify({
-  ...Object.fromEntries(ADV.map((id) => [id, $(id).value])), ocr: $("ocr").checked }));
+  ...Object.fromEntries(ADV.map((id) => [id, $(id).value])), ocr: $("ocr").checked, semantic: $("semantic").checked }));
 const savedAdv = JSON.parse(localStorage.getItem("advanced") || "{}");
 for (const id of ADV) {
   if (id in savedAdv) $(id).value = savedAdv[id];
@@ -214,11 +215,41 @@ for (const id of ADV) {
 }
 $("ocr").checked = !!savedAdv.ocr;
 $("ocr").onchange = saveAdv;
-$("adv-reset").onclick = () => { for (const id of ADV) $(id).value = ADV_DEFAULT[id]; $("ocr").checked = false; saveAdv(); };
-// Optional external tools: OCR needs tesseract; PDF page previews need pdftoppm.
-let tools = { ocr: null, pdf: false };
+$("adv-reset").onclick = () => {
+  for (const id of ADV) $(id).value = ADV_DEFAULT[id];
+  $("ocr").checked = $("semantic").checked = false;
+  $("model-row").hidden = true;
+  saveAdv();
+};
+// Optional pieces: OCR needs tesseract; PDF page previews need pdftoppm; meaning needs the model.
+let tools = { ocr: null, pdf: false, model: false };
+// Semantic grouping: ticking the box only asks; the model downloads on an explicit click.
+$("semantic").onchange = () => {
+  $("model-row").hidden = !($("semantic").checked && !tools.model);
+  if (!$("model-row").hidden) $("semantic").checked = false; // stays off until the model is here
+  saveAdv();
+};
+$("model-no").onclick = () => { $("model-row").hidden = true; };
+$("model-get").onclick = async () => {
+  for (const b of [$("model-get"), $("model-no"), $("analyze")]) b.disabled = true;
+  setStatus("Downloading the meaning model (about 240 MB), this can take a few minutes…");
+  try {
+    await invoke("download_model");
+    tools.model = true;
+    $("semantic").checked = true;
+    $("model-row").hidden = true;
+    saveAdv();
+    setStatus("Meaning model ready. Analyze now also groups files by meaning, fully offline.");
+  } catch (e) {
+    setStatus(`Model download failed: ${e}`, true);
+  } finally {
+    $("model-get").disabled = $("model-no").disabled = false;
+    $("analyze").disabled = !root;
+  }
+};
 invoke("tools").then((t) => {
   tools = t;
+  $("semantic").checked = !!savedAdv.semantic && t.model;
   if (t.ocr) $("ocr-label").textContent += ` · ${t.ocr.replaceAll("+", ", ")}`;
   else {
     $("ocr").checked = false;
@@ -239,6 +270,7 @@ const analyzeOpts = () => ({
   yearSplitMin: Math.round(advNum("year-split")),
   ignore: $("ignore").value.split(",").map((s) => s.trim()).filter(Boolean),
   ocr: $("ocr").checked && !$("ocr").disabled,
+  semantic: $("semantic").checked && tools.model,
 });
 
 $("pick").onclick = async () => {

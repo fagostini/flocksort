@@ -97,6 +97,7 @@ input[type=range] { accent-color: var(--accent); width: 170px; }
 .adv { display: flex; gap: 8px; align-items: center; white-space: nowrap; }
 .adv.grow { flex: 1; min-width: 240px; }
 .adv.check { min-height: 0; }
+.model-row { flex-basis: 100%; flex-wrap: wrap; white-space: normal; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }
 .thumb img.page { object-fit: contain; object-position: top; background: #fff; }
 .adv.grow input { flex: 1; }
 .adv input[type=number] { width: 72px; }

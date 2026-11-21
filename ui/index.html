@@ -58,7 +58,14 @@
           <input id="ignore" type="text" placeholder="e.g. *.tmp, Backup*" spellcheck="false"></label>
         <label class="adv check"><input id="ocr" type="checkbox">
           <span id="ocr-label">Read text from scans and photos (OCR, slow)</span></label>
+        <label class="adv check"><input id="semantic" type="checkbox">
+          <span>Group by meaning too (multilingual AI model, runs offline)</span></label>
         <button id="adv-reset" type="button" class="small">Reset</button>
+        <div id="model-row" class="adv model-row" hidden>
+          <span class="small">The meaning model (about 240 MB) is downloaded once; this is the only time Organize goes online.</span>
+          <button id="model-get" type="button" class="small primary">Download model</button>
+          <button id="model-no" type="button" class="small">Not now</button>
+        </div>
       </div>
     </details>
   </section>
@@ -73,6 +80,7 @@
     <ol id="stages" class="stages">
       <li data-stage="counting">Count files</li>
       <li data-stage="reading">Read names &amp; contents</li>
+      <li data-stage="understanding" hidden>Understand meaning</li>
       <li data-stage="grouping">Group similar files</li>
     </ol>
   </section>

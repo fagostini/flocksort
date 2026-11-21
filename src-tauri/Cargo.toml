@@ -19,6 +19,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 kamadak-exif = "0.6"
 kodama = "0.3"
 trash = "5" # "delete" = move to the system Trash / Recycle Bin, recoverable
+fastembed = "7.7.1"
 
 [features]
 default = ["custom-protocol"]
