@@ -34,6 +34,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - **Destination folder**: type the path, or click **Browse…** to pick a folder with the system dialog. Only folders inside the chosen folder are accepted.
 - **Collapsible cards** with a one-line summary ("5 files → Photos/Rome") when collapsed; **Expand / Collapse** all from the toolbar. With more than 12 groups, cards start collapsed so the list is easy to scan.
 - Per-file **Move / Keep / Delete** choice, **Set all** per group, per-group on/off switch, bulk include/skip, and filter chips by proposal type.
+- **Edit groups**: drag a file onto another card to move it there, or use the file's **Group…** menu (keyboard-friendly), which also offers **New group** to split it off. **Merge into…** on a card moves all its files into another group. Moved files go into the destination group's folder.
 - **Remembers kept files** per folder: files you chose to keep are pre-set to Keep on the next scan.
 - **Delete duplicates**: files already in the destination can be marked **Delete** too, e.g. after spotting a duplicate in the comparison row.
 - Running total at the bottom ("11 files will be moved into 4 folders · 1 file will be deleted") and a confirmation dialog with a before/after folder tree (files in and out per folder, folders to be created marked **new**) and, separately in red, every file to delete.
@@ -137,6 +138,7 @@ cargo test
    Previews are off by default: switch on **Previews** in the toolbar (all groups) or on a card (that group only). Photos show an image, documents a text snippet.
    Click an image tile to open the full-size viewer: browse with ← / →, and choose Move / Keep / Delete from there too.
    Files you leave on **Keep** (or in a skipped group) when you apply are remembered for that folder: the next Analyze shows them again but already set to Keep, and groups where every file was kept start skipped, at the bottom. Set a file back to Move to forget it.
+   To fix a grouping, drag a file onto another card, or pick a group (or **New group**) in the file's **Group…** menu; **Merge into…** on a card joins two groups. A group left empty disappears, and edits last until the next Analyze.
    The filter chips (*All / Join existing folder / New folder / Sort by type*) only change what you see; **Include all shown / Skip all shown** act on the visible cards.
 5. **Review & apply…**: the bottom bar shows how many files will be moved and deleted. The confirmation shows the affected folders as a tree, with +N files in, −N out, and **new** on folders that will be created, plus, in red, every file going to the Trash. Everything included is applied, whatever the current filter.
 6. **Undo last apply**: puts every moved file back where it was and removes folders the app created, if they are now empty. Repeat it to undo earlier applies. **Cancel** stops it; the files not yet restored stay in the log for the next Undo. Deleted files are not restored by Undo: restore them from your system Trash.
@@ -207,14 +209,13 @@ ui/
 - **Only the top 3 words** form a group's label; labels can be odd for mixed groups (just edit the target).
 - **Content formats:** XLSX reads only shared strings (not numbers or formulas). EML decodes base64, quoted-printable and encoded subjects, but non-Western charsets other than UTF-8 (e.g. Cyrillic ISO-8859-5) are read as Latin-1.
 - **Undo only covers moves made by the app.** If files are changed by other programs between apply and undo, those entries are reported and kept for retry.
-- Proposals are recomputed on each Analyze (file text comes from the cache; grouping reruns). Your edits to targets are not saved, only which files you kept.
+- Proposals are recomputed on each Analyze (file text comes from the cache; grouping reruns). Your edits to targets and groups are not saved, only which files you kept.
 
 ## Possible next steps
 
 - **Semantic grouping:** an offline embedding model (e.g. the `fastembed` crate, ~80 MB ONNX model) so documents about the same topic group together even with different wording or language.
 - **OCR** for scanned PDFs and photos of documents (Tesseract).
 - **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
-- **Better UI:** drag & drop files between groups, merge/split groups.
 - **More previews:** rendered first-page PDF thumbnails, and full-size HEIC/RAW decoding.
 - **Custom type families** (which extensions count as documents, images, …).
 - **Rules & watch mode:** save accepted decisions as rules ("PDFs with *enel* go to `Docs/Invoices`") and apply them automatically to new files in `Downloads`.

@@ -280,6 +280,47 @@ $("analyze").onclick = async () => {
   }
 };
 
+// ---------- group editing: move files between groups, merge, split ----------
+let dragged = null; // { from: group, src } while a tile is being dragged
+
+function rerender() {
+  const y = window.scrollY;
+  render();
+  window.scrollTo(0, y);
+}
+
+function moveFiles(from, srcs, to) {
+  const moving = from.files.filter((f) => srcs.includes(f.src));
+  if (!moving.length || from === to) return;
+  from.files = from.files.filter((f) => !srcs.includes(f.src));
+  to.files.push(...moving.map((f) => ({ ...f, sub: "", action: "move" })));
+  to.on = true;
+  to.collapsed = false;
+  if (!from.files.length) groups.splice(groups.indexOf(from), 1);
+  rerender();
+  setStatus(`${plural(moving.length, "file")} moved to “${to.label}”.`);
+}
+
+function splitOff(from, srcs) {
+  const label = `${from.label} 2`;
+  const g = { ...from, label, kind: "new", score: 0, reason: `Split from “${from.label}” by you`,
+    target: join(parent(from.target), label), files: [], already: [], on: true, collapsed: false };
+  groups.splice(groups.indexOf(from) + 1, 0, g);
+  moveFiles(from, srcs, g);
+}
+
+// <select> listing the other groups; options are built on focus so big reviews stay light.
+function groupPicker(g, label, extra, onPick) {
+  const s = el("select", { className: "regroup", attrs: { "aria-label": label } }, el("option", { value: "", textContent: label }));
+  s.onfocus = () => {
+    s.replaceChildren(el("option", { value: "", textContent: label }),
+      ...groups.map((o, i) => o === g ? null : el("option", { value: String(i), textContent: o.label })).filter(Boolean),
+      ...extra.map(([v, t]) => el("option", { value: v, textContent: t })));
+  };
+  s.onchange = () => s.value && onPick(s.value);
+  return s;
+}
+
 // ---------- review ----------
 function render() {
   renderChips();
@@ -326,6 +367,18 @@ function renderCard(g) {
   const card = el("article", { className: `card kind-${g.kind}` });
   card.dataset.kind = g.kind;
   card.hidden = filter !== "" && g.kind !== filter;
+  card.ondragover = (e) => {
+    if (!dragged || dragged.from === g) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    card.classList.add("drop");
+  };
+  card.ondragleave = (e) => { if (!card.contains(e.relatedTarget)) card.classList.remove("drop"); };
+  card.ondrop = (e) => {
+    e.preventDefault();
+    card.classList.remove("drop");
+    if (dragged) moveFiles(dragged.from, [dragged.src], g);
+  };
 
   // header: collapse chevron + what + summary when collapsed + include switch
   const sw = el("button", { className: "switch", type: "button", attrs: { role: "switch", "aria-label": `Include group ${g.label}` } },
@@ -384,6 +437,7 @@ function renderCard(g) {
   const setAll = (a) => { g.files.forEach((f) => (f.action = a)); sync(); };
   const tools = el("div", { className: "card-tools" },
     hasPreviews ? el("label", { className: "tool" }, cardPrev, el("span", { className: "with-icon" }, icon("image"), "Previews")) : el("span"),
+    groupPicker(g, "Merge into…", [], (v) => moveFiles(g, g.files.map((f) => f.src), groups[Number(v)])),
     el("div", { className: "tool" }, el("span", { className: "muted small", textContent: "Set all files to" }),
       el("div", { className: "btn-group", attrs: { role: "group", "aria-label": `Set all files in ${g.label}` } },
         ...FILE_ACTIONS.map(([a, t]) => { const b = el("button", { type: "button", className: `small-btn set-${a}`, textContent: t }); b.onclick = () => setAll(a); return b; }))));
@@ -459,7 +513,15 @@ function tile(g, item, ref, openAt, cardSync) {
   const meta = el("div", { className: "tile-meta" }, el("span", { className: "tile-name", textContent: name, title: item.src }));
   if (!ref) meta.append(el("span", { className: "tile-from small muted", textContent: `from ${where(parent(item.src))}` }));
   meta.append(dest);
+  if (!ref) meta.append(groupPicker(g, "Group…", [["new", "New group"]],
+    (v) => (v === "new" ? splitOff(g, [item.src]) : moveFiles(g, [item.src], groups[Number(v)]))));
   const node = el("div", { className: `tile ${ref ? "ref" : ""}` }, thumb, meta, seg);
+  if (!ref) {
+    node.draggable = true;
+    node.title = "Drag onto another group to move it there";
+    node.ondragstart = (e) => { dragged = { from: g, src: item.src }; e.dataTransfer.setData("text/plain", item.src); e.dataTransfer.effectAllowed = "move"; };
+    node.ondragend = () => { dragged = null; document.querySelectorAll(".card.drop").forEach((c) => c.classList.remove("drop")); };
+  }
 
   return {
     node,

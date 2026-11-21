@@ -12,7 +12,8 @@
       {
         "title": "Organize — offline file re-organiser",
         "width": 1100,
-        "height": 780
+        "height": 780,
+        "dragDropEnabled": false
       }
     ],
     "security": {
