@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Drive the Organize Tauri app through tauri-driver (W3C WebDriver over HTTP). No npm deps.
+// Drive the Flocksort Tauri app through tauri-driver (W3C WebDriver over HTTP). No npm deps.
 // One command per invocation; the WebDriver session id is kept in a state file between calls.
 //
 //   node driver.mjs up                 start tauri-driver + app session (needs $DISPLAY)
@@ -18,10 +18,10 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const UNIT = resolve(HERE, "../../..");
-const APP = process.env.ORGANIZE_APP || join(UNIT, "src-tauri/target/release/organize");
+const APP = process.env.FLOCKSORT_APP || join(UNIT, "src-tauri/target/release/flocksort");
 const PORT = 4444;
 const BASE = `http://127.0.0.1:${PORT}`;
-const STATE = join(tmpdir(), "organize-driver.json");
+const STATE = join(tmpdir(), "flocksort-driver.json");
 const ELEM = "element-6066-11e4-a52e-4f735466cecf";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -45,7 +45,7 @@ const cmds = {
   async up() {
     if (!process.env.DISPLAY) throw new Error("DISPLAY not set: start Xvfb first (see SKILL.md)");
     if (!existsSync(APP)) throw new Error(`app binary missing: ${APP} (cargo build --release in src-tauri)`);
-    const log = openSync(join(tmpdir(), "organize-tauri-driver.log"), "a");
+    const log = openSync(join(tmpdir(), "flocksort-tauri-driver.log"), "a");
     const td = spawn("tauri-driver", ["--port", String(PORT)], { detached: true, stdio: ["ignore", log, log] });
     td.unref();
     for (let i = 0; ; i++) {

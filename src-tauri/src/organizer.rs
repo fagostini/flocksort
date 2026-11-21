@@ -16,8 +16,9 @@ use walkdir::WalkDir;
 const MAX_CLUSTER_FAMILY: usize = 6000;
 const MAX_TEXT_CHARS: usize = 8000;
 const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
-const UNDO_PREFIX: &str = ".organize-undo-";
-const CACHE_FILE: &str = ".organize-cache.json";
+const UNDO_PREFIX: &str = ".flocksort-undo-";
+const OLD_UNDO_PREFIX: &str = ".organize-undo-"; // name before the rename to Flocksort
+const CACHE_FILE: &str = ".flocksort-cache.json";
 /// Bump when text extraction changes, so old cached words are re-read.
 const CACHE_VERSION: u32 = 4;
 
@@ -572,7 +573,7 @@ fn run_with_timeout(cmd: &mut std::process::Command, timeout: std::time::Duratio
 /// Fresh, empty scratch folder for rendered pages; removed by the caller.
 fn scratch_dir() -> Option<PathBuf> {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let d = std::env::temp_dir().join(format!("organize-{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
+    let d = std::env::temp_dir().join(format!("flocksort-{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
     fs::create_dir_all(&d).ok()?;
     Some(d)
 }
@@ -840,6 +841,7 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
     // Rewrite only if something changed. A read-only folder just means no cache.
     if misses > 0 || fresh.files.len() != loaded {
         let _ = fs::write(root.join(CACHE_FILE), serde_json::to_vec(&fresh).unwrap());
+        let _ = fs::remove_file(root.join(".organize-cache.json")); // pre-rename cache, now unused
     }
     progress("reading", total, total);
     Ok(files)
@@ -914,7 +916,8 @@ fn embed_missing(files: &mut [FileInfo], keys: &[Option<String>], cache: &mut Ca
 
 // ---------- rules: saved "files named like this go there" decisions ----------
 
-const RULES_FILE: &str = ".organize-rules.json";
+const RULES_FILE: &str = ".flocksort-rules.json";
+const OLD_RULES_FILE: &str = ".organize-rules.json"; // name before the rename to Flocksort
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Rule {
@@ -934,7 +937,12 @@ impl Rule {
 
 /// Rules saved in the chosen folder (shared by the app and the CLI). Missing or unreadable = none.
 pub fn load_rules(root: &Path) -> Vec<Rule> {
-    fs::read(root.join(RULES_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    // Falls back to the pre-rename file; the next save moves the rules to the new name.
+    [RULES_FILE, OLD_RULES_FILE]
+        .iter()
+        .find_map(|f| fs::read(root.join(f)).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 /// Replace the folder's rules. Targets must stay inside the folder; empty word lists are dropped,
@@ -951,6 +959,7 @@ pub fn save_rules(root: &Path, rules: &[Rule]) -> Result<(), String> {
         out.push(Rule { words, family: r.family.clone(), target });
     }
     let path = root.join(RULES_FILE);
+    let _ = fs::remove_file(root.join(OLD_RULES_FILE));
     if out.is_empty() {
         return match fs::remove_file(&path) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
@@ -1471,13 +1480,19 @@ pub fn missing_dirs(root: &Path, dirs: &[String]) -> Vec<String> {
     dirs.iter().filter(|d| safe_rel(d, true).is_ok_and(|p| !root.join(p).is_dir())).cloned().collect()
 }
 
+/// Most recent undo log, by its timestamp. Logs written before the rename to Flocksort
+/// (`.organize-undo-*`) still count, so they can be undone too.
 pub fn latest_undo_log(root: &Path) -> Option<PathBuf> {
     fs::read_dir(root)
         .ok()?
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(UNDO_PREFIX))
-        .map(|e| e.path())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let stamp = [UNDO_PREFIX, OLD_UNDO_PREFIX].iter().find_map(|p| name.strip_prefix(p))?.to_string();
+            Some((stamp, e.path()))
+        })
         .max()
+        .map(|(_, p)| p)
 }
 
 /// Reverse an apply. Failed moves, and those skipped after a cancel, stay in the log so undo can
@@ -1560,7 +1575,7 @@ mod tests {
         assert_eq!(quiet_catch::<()>(|| panic!("bad font")), None);
         assert_eq!(quiet_catch(|| Some(1)), Some(1));
         assert!(!QUIET_PANICS.with(|q| q.get()), "quiet mode must be reset after a panic");
-        let junk = std::env::temp_dir().join(format!("organize-junk-{}.pdf", std::process::id()));
+        let junk = std::env::temp_dir().join(format!("flocksort-junk-{}.pdf", std::process::id()));
         fs::write(&junk, b"%PDF-1.4 not really a pdf").unwrap();
         assert_eq!(pdf_text(&junk), None);
         fs::remove_file(junk).unwrap();
@@ -1572,16 +1587,16 @@ mod tests {
     fn trash_really_moves_to_trash() {
         let dir = std::env::current_dir().unwrap().join("target/trash-test");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("organize-trash-test.txt"), "x").unwrap();
-        let r = apply(&dir, &[], &["organize-trash-test.txt".into()], &|_, _, _| {}, &AtomicBool::new(false));
+        fs::write(dir.join("flocksort-trash-test.txt"), "x").unwrap();
+        let r = apply(&dir, &[], &["flocksort-trash-test.txt".into()], &|_, _, _| {}, &AtomicBool::new(false));
         assert_eq!(r.trashed, 1, "{:?}", r.errors);
-        assert!(!dir.join("organize-trash-test.txt").exists());
+        assert!(!dir.join("flocksort-trash-test.txt").exists());
     }
 
     #[test]
     fn office_zip_text() {
         use std::io::Write;
-        let p = std::env::temp_dir().join(format!("organize-zip-{}.pptx", std::process::id()));
+        let p = std::env::temp_dir().join(format!("flocksort-zip-{}.pptx", std::process::id()));
         let mut w = zip::ZipWriter::new(fs::File::create(&p).unwrap());
         let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         for (name, body) in [
@@ -1601,7 +1616,7 @@ mod tests {
 
     #[test]
     fn previews_snippet_and_exif_thumbnail() {
-        let root = std::env::temp_dir().join(format!("organize-prev-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("flocksort-prev-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.txt"), "Quarterly   budget\n\nforecast for 2025 and beyond").unwrap();
@@ -1638,7 +1653,7 @@ mod tests {
             eprintln!("tesseract/pdftoppm not installed: skipping");
             return;
         }
-        let root = std::env::temp_dir().join(format!("organize-ocr-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("flocksort-ocr-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let made = std::process::Command::new("convert")
@@ -1694,7 +1709,7 @@ mod tests {
             eprintln!("{cos:.3} -> {:.3}  {a} | {b}", semantic_score(cos));
         }
         // End to end: an Italian and an English bill only group in semantic mode.
-        let root = std::env::temp_dir().join(format!("organize-sem-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("flocksort-sem-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for (p, body) in [
             ("a/scansione_7.txt", "Bolletta luce Enel marzo importo da pagare entro il 15"),
@@ -1721,7 +1736,7 @@ mod tests {
 
     #[test]
     fn undo_log_survives_a_crash_and_reads_old_format() {
-        let root = std::env::temp_dir().join(format!("organize-undolog-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("flocksort-undolog-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for f in ["a/1.txt", "a/2.txt", "a/3.txt"] {
             fs::create_dir_all(root.join("a")).unwrap();
@@ -1752,7 +1767,7 @@ mod tests {
 
     #[test]
     fn rules_send_matching_files_and_skip_clustering() {
-        let root = std::env::temp_dir().join(format!("organize-rules-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("flocksort-rules-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for p in ["Docs/Invoices/Invoice_Enel_2023_11.pdf", "Downloads/Invoice_Enel_2024_01.pdf", "Downloads/invoice-enel-march.pdf",
                   "Downloads/enel_contract.pdf", "Downloads/invoice_enel.jpg", "Downloads/a.mp3", "Downloads/b.zip"] {
@@ -1784,7 +1799,7 @@ mod tests {
 
     #[test]
     fn watch_moves_only_new_settled_rule_matches() {
-        let root = std::env::temp_dir().join(format!("organize-watch-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("flocksort-watch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mk = |p: &str| {
             let f = root.join(p);
@@ -1806,10 +1821,31 @@ mod tests {
     }
 
     #[test]
+    fn files_from_before_the_rename_still_work() {
+        let root = std::env::temp_dir().join(format!("flocksort-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("b/x.txt"), "x").unwrap();
+        fs::write(root.join(".organize-undo-1700000000000.json"), r#"{"moves":[["x.txt","b/x.txt"]],"created_dirs":["b"]}"#).unwrap();
+        fs::write(root.join(".flocksort-undo-1600000000000.json"), "").unwrap(); // older
+        let log = latest_undo_log(&root).unwrap();
+        assert!(log.ends_with(".organize-undo-1700000000000.json"), "newest by time, whatever the prefix");
+        assert_eq!(undo(&root, &log, &|_, _, _| {}, &AtomicBool::new(false)).unwrap().moved, 1);
+        assert!(root.join("x.txt").exists());
+        let rule = r#"[{"words":["enel"],"family":"Documents","target":"Bills"}]"#;
+        fs::write(root.join(OLD_RULES_FILE), rule).unwrap();
+        let rules = load_rules(&root);
+        assert_eq!(rules.len(), 1);
+        save_rules(&root, &rules).unwrap();
+        assert!(root.join(RULES_FILE).exists() && !root.join(OLD_RULES_FILE).exists(), "moved to the new name");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn settings_change_grouping() {
         assert!(glob("*.TMP", "a.tmp") && glob("backup*", "Backup 2024") && glob("?.txt", "a.txt"));
         assert!(!glob("*.tmp", "a.tmp.pdf") && !glob("?.txt", "ab.txt"));
-        let root = std::env::temp_dir().join(format!("organize-opts-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("flocksort-opts-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         // Docs holds 2 of 3 invoices, but the invoices are only 2 of 6 files there.
         for p in ["Docs/invoice_enel_1.pdf", "Docs/invoice_enel_2.pdf", "Docs/a.mp3", "Docs/b.mp4", "Docs/c.zip", "Docs/d.xlsx",
@@ -1858,7 +1894,7 @@ mod tests {
 
     #[test]
     fn scan_cache_hits_and_invalidates() {
-        let root = std::env::temp_dir().join(format!("organize-cache-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("flocksort-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("a")).unwrap();
         fs::write(root.join("a/notes.txt"), "shopping list milk").unwrap();
@@ -1892,7 +1928,7 @@ mod tests {
 
     #[test]
     fn plan_apply_undo_roundtrip() {
-        let root = std::env::temp_dir().join(format!("organize-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("flocksort-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for (p, body) in [
             ("Docs/Invoices/Invoice_Enel_2023_11.pdf", "x"),

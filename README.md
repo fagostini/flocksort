@@ -1,4 +1,4 @@
-# Organize: offline file re-organiser
+# Flocksort: offline file re-organiser
 
 A desktop app that helps tidy up large, messy folders. It scans a folder, groups files that belong together (by **type**, **name** and **content**) and proposes where to move them, either into a folder where similar files already live or into a new folder named after the group.
 
@@ -37,8 +37,8 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - **Collapsible cards** with a one-line summary ("5 files → Photos/Rome") when collapsed; **Expand / Collapse** all from the toolbar. With more than 12 groups, cards start collapsed so the list is easy to scan.
 - Per-file **Move / Keep / Delete** choice, **Set all** per group, per-group on/off switch, bulk include/skip, and filter chips by proposal type.
 - **Edit groups**: drag a file onto another card to move it there, or use the file's **Group…** menu (keyboard-friendly), which also offers **New group** to split it off. **Merge into…** on a card moves all its files into another group. Moved files go into the destination group's folder.
-- **Rules**: tick **Remember** on a group and, after you apply, files of that type whose names contain the same words (e.g. *invoice enel*) are proposed for that folder on every later Analyze, first and in their own *Matches your rule* cards. You still review everything. Rules live in the folder (`.organize-rules.json`); see or forget them under **Advanced**, or with `organize-cli rules`.
-- **Watch mode** (optional, while the app is open): **Watch this folder** moves *new* files that match a rule automatically, once they've been unchanged for a minute. Files that were there when watching started are never touched, nothing is deleted or overwritten, and each batch can be undone like any apply. `organize-cli watch <folder>` does the same from a terminal.
+- **Rules**: tick **Remember** on a group and, after you apply, files of that type whose names contain the same words (e.g. *invoice enel*) are proposed for that folder on every later Analyze, first and in their own *Matches your rule* cards. You still review everything. Rules live in the folder (`.flocksort-rules.json`); see or forget them under **Advanced**, or with `flocksort-cli rules`.
+- **Watch mode** (optional, while the app is open): **Watch this folder** moves *new* files that match a rule automatically, once they've been unchanged for a minute. Files that were there when watching started are never touched, nothing is deleted or overwritten, and each batch can be undone like any apply. `flocksort-cli watch <folder>` does the same from a terminal.
 - **Remembers kept files** per folder: files you chose to keep are pre-set to Keep on the next scan.
 - **Delete duplicates**: files already in the destination can be marked **Delete** too, e.g. after spotting a duplicate in the comparison row.
 - Running total at the bottom ("11 files will be moved into 4 folders · 1 file will be deleted") and a confirmation dialog with a before/after folder tree (files in and out per folder, folders to be created marked **new**) and, separately in red, every file to delete.
@@ -57,7 +57,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - **Progress bar with stages** (Count files → Read names & contents → Group similar files) showing "1,240 of 8,500 · 14%". It appears only for jobs longer than 0.4 seconds.
 - **Cancel** a running scan (nothing changes), apply (stops before the next file; moves already done stay and can be undone) or undo (files not yet restored stay in the undo log; run Undo again to finish).
 - Responsive UI: all work runs in the background.
-- **Command-line tool** `organize-cli` (plan / apply / undo) using the same engine, for scripting and headless use.
+- **Command-line tool** `flocksort-cli` (plan / apply / undo) using the same engine, for scripting and headless use.
 
 ---
 
@@ -92,12 +92,12 @@ The Tauri CLI is only needed to build installers (`cargo install tauri-cli --ver
 ## Installation
 
 ```bash
-git clone <repo-url> organize
-cd organize/src-tauri
+git clone <repo-url> flocksort
+cd flocksort/src-tauri
 cargo build --release
 ```
 
-The binary is written to `src-tauri/target/release/organize`. Copy it anywhere on your `PATH`, or run it from there.
+The binary is written to `src-tauri/target/release/flocksort`. Copy it anywhere on your `PATH`, or run it from there.
 
 ### Installers
 
@@ -157,18 +157,18 @@ cargo test
 
 ### Command line
 
-`organize-cli` uses the same engine without a window. It never deletes, and `apply` writes the same undo log as the app.
+`flocksort-cli` uses the same engine without a window. It never deletes, and `apply` writes the same undo log as the app.
 
 ```bash
 cd src-tauri
-cargo build --release --bin organize-cli
-target/release/organize-cli plan ~/Downloads                 # show proposals, change nothing
-target/release/organize-cli plan ~/Downloads --json          # proposals as JSON
-target/release/organize-cli apply ~/Downloads --ignore '*.tmp' --sim 0.6
-target/release/organize-cli undo ~/Downloads                 # repeat to go further back
+cargo build --release --bin flocksort-cli
+target/release/flocksort-cli plan ~/Downloads                 # show proposals, change nothing
+target/release/flocksort-cli plan ~/Downloads --json          # proposals as JSON
+target/release/flocksort-cli apply ~/Downloads --ignore '*.tmp' --sim 0.6
+target/release/flocksort-cli undo ~/Downloads                 # repeat to go further back
 ```
 
-`organize-cli download-model` fetches the meaning model into the same folder the app uses. `organize-cli rules <folder>` lists the folder's rules (`--forget <n>` deletes one); `plan` and `apply` follow them. Options: `--sim`, `--no-loose`, `--ocr`, `--semantic`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C is safe: the files moved so far can be undone.
+`flocksort-cli download-model` fetches the meaning model into the same folder the app uses. `flocksort-cli rules <folder>` lists the folder's rules (`--forget <n>` deletes one); `plan` and `apply` follow them. Options: `--sim`, `--no-loose`, `--ocr`, `--semantic`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C is safe: the files moved so far can be undone.
 
 ### What gets scanned
 
@@ -182,8 +182,8 @@ target/release/organize-cli undo ~/Downloads                 # repeat to go furt
 - Target folders that try to leave the chosen folder (`../`, absolute paths, or a folder outside it picked with Browse…) are rejected.
 - Deleting uses the system Trash (freedesktop Trash on Linux, Trash on macOS, Recycle Bin on Windows). Files are trashed before moves run. Only regular files inside the chosen folder can be deleted.
 - Moves across filesystems fall back to copy, then size check, then removing the original.
-- Each apply writes an undo log `.organize-undo-<timestamp>.json` in the chosen folder, one line per change, written right after each move, so even a crash or forced quit mid-apply can be undone. If the log can't be written, the apply stops before moving anything else. If an undo partially fails (e.g. a file was moved again meanwhile) or is cancelled, the remaining entries stay in the log so you can retry.
-- Analyze keeps a cache `.organize-cache.json` in the chosen folder with the text read from each file (keyed by name, size and modified time, so it still applies after files are moved). Re-scans only read new or changed files. Delete the file to force a full re-read; in read-only folders nothing is cached.
+- Each apply writes an undo log `.flocksort-undo-<timestamp>.json` in the chosen folder, one line per change, written right after each move, so even a crash or forced quit mid-apply can be undone. If the log can't be written, the apply stops before moving anything else. If an undo partially fails (e.g. a file was moved again meanwhile) or is cancelled, the remaining entries stay in the log so you can retry.
+- Analyze keeps a cache `.flocksort-cache.json` in the chosen folder with the text read from each file (keyed by name, size and modified time, so it still applies after files are moved). Re-scans only read new or changed files. Delete the file to force a full re-read; in read-only folders nothing is cached.
 
 ## How it works
 
@@ -204,7 +204,7 @@ src-tauri/
   src/organizer.rs   scan, grouping, proposals, apply, undo, tests
   src/main.rs        Tauri commands (thin wrapper)
   src/lib.rs         exposes organizer to both binaries
-  src/bin/organize-cli.rs   command-line front-end
+  src/bin/flocksort-cli.rs   command-line front-end
 ui/
   index.html, main.js, style.css
 ```
@@ -229,6 +229,6 @@ ui/
 - **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
 - **More previews:** full-size HEIC/RAW decoding.
 - **Custom type families** (which extensions count as documents, images, …).
-- **Background watching:** watch mode runs only while the app (or `organize-cli watch`) is open; a system service or login item could keep it running.
+- **Background watching:** watch mode runs only while the app (or `flocksort-cli watch`) is open; a system service or login item could keep it running.
 - **Scale:** approximate nearest-neighbour or MinHash blocking for folders with tens of thousands of files.
 - **Signed installers** (macOS notarisation, Windows code signing) and auto-update.

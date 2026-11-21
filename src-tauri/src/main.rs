@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use organize::organizer;
+use flocksort::organizer;
 
 use serde::Serialize;
 use std::cell::Cell;
@@ -175,7 +175,7 @@ fn tools(app: AppHandle) -> serde_json::Value {
     serde_json::json!({ "ocr": organizer::ocr_langs(), "pdf": organizer::has_pdftoppm(), "model": model })
 }
 
-/// The embedding model lives in the app's data folder (shared with organize-cli).
+/// The embedding model lives in the app's data folder (shared with flocksort-cli).
 fn model_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_data_dir().map(|d| d.join("model")).map_err(|e| e.to_string())
 }
@@ -219,5 +219,5 @@ fn main() {
         .manage(Watching::default())
         .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb, tools, download_model, rules, set_rules, watch])
         .run(tauri::generate_context!())
-        .expect("error while running Organize");
+        .expect("error while running Flocksort");
 }

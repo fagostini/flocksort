@@ -1,12 +1,12 @@
 //! Command-line front-end: same engine as the desktop app, no window.
-use organize::organizer::{self, ApplyResult, MoveReq, Opts};
+use flocksort::organizer::{self, ApplyResult, MoveReq, Opts};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-const USAGE: &str = "usage: organize-cli <plan|apply|undo> <folder> [options]
-       organize-cli rules <folder> [--forget <n>]
-       organize-cli watch <folder> [--ignore <glob>]...
-       organize-cli download-model
+const USAGE: &str = "usage: flocksort-cli <plan|apply|undo> <folder> [options]
+       flocksort-cli rules <folder> [--forget <n>]
+       flocksort-cli watch <folder> [--ignore <glob>]...
+       flocksort-cli download-model
 
   plan    show the proposals (changes nothing)
   apply   move every proposed file and write an undo log (never deletes)
@@ -117,7 +117,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     opts.model_dir = model_dir();
     if opts.semantic && !opts.model_dir.as_deref().is_some_and(organizer::model_ready) {
-        return Err("--semantic needs the model: run `organize-cli download-model` first".into());
+        return Err("--semantic needs the model: run `flocksort-cli download-model` first".into());
     }
     let quiet = |_: &str, _: usize, _: usize| {};
     // No Ctrl-C handler needed: apply appends to the undo log after every change, so an

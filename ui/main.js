@@ -293,7 +293,7 @@ async function refreshUndo() {
   $("undo").disabled = !root || !(await invoke("can_undo", { root }));
 }
 
-// ---------- rules (saved in the folder as .organize-rules.json) ----------
+// ---------- rules (saved in the folder as .flocksort-rules.json) ----------
 let rules = [];
 // Watch is per session and per folder: off at start, and stopped when the folder changes or no rules remain.
 let watchedRoot = "";

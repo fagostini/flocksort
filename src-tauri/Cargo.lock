@@ -1391,6 +1391,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "flocksort"
+version = "0.1.0"
+dependencies = [
+ "fastembed",
+ "kamadak-exif",
+ "kodama",
+ "lopdf",
+ "pdf-extract",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "trash",
+ "walkdir",
+ "zip",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3432,25 +3451,6 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
-
-[[package]]
-name = "organize"
-version = "0.1.0"
-dependencies = [
- "fastembed",
- "kamadak-exif",
- "kodama",
- "lopdf",
- "pdf-extract",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "trash",
- "walkdir",
- "zip",
-]
 
 [[package]]
 name = "ort"
