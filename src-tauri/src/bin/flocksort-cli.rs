@@ -38,7 +38,7 @@ fn num<T: std::str::FromStr>(flag: &str, v: Option<&String>) -> Result<T, String
     v.and_then(|v| v.parse().ok()).ok_or(format!("{flag} needs a number\n\n{USAGE}"))
 }
 
-/// Same folder the desktop app uses: <data dir>/local.organize.app/model.
+/// Same folder the desktop app uses: <data dir>/app.flocksort/model.
 fn model_dir() -> Option<std::path::PathBuf> {
     let env = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     let data = if cfg!(windows) {
@@ -48,7 +48,7 @@ fn model_dir() -> Option<std::path::PathBuf> {
     } else {
         env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share")))?
     };
-    Some(data.join("local.organize.app/model"))
+    Some(data.join("app.flocksort/model"))
 }
 
 fn run(args: Vec<String>) -> Result<(), String> {

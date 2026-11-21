@@ -17,7 +17,6 @@ const MAX_CLUSTER_FAMILY: usize = 6000;
 const MAX_TEXT_CHARS: usize = 8000;
 const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
 const UNDO_PREFIX: &str = ".flocksort-undo-";
-const OLD_UNDO_PREFIX: &str = ".organize-undo-"; // name before the rename to Flocksort
 const CACHE_FILE: &str = ".flocksort-cache.json";
 /// Bump when text extraction changes, so old cached words are re-read.
 const CACHE_VERSION: u32 = 4;
@@ -72,8 +71,8 @@ pub struct MoveReq {
     pub dir: String,
 }
 
-/// Undo log contents. Older versions wrote this struct as one JSON document.
-#[derive(Serialize, Deserialize, Default, Debug)]
+/// Undo log contents, as read from its JSON Lines file.
+#[derive(Default, Debug)]
 struct UndoLog {
     moves: Vec<(String, String)>,
     created_dirs: Vec<String>,
@@ -90,9 +89,6 @@ enum UndoLine {
 
 fn read_undo_log(path: &Path) -> Result<UndoLog, String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    if let Ok(old) = serde_json::from_str::<UndoLog>(&text) {
-        return Ok(old); // pre-JSON-Lines format
-    }
     let mut log = UndoLog::default();
     // A line cut short by a crash doesn't parse and is skipped: its change never completed.
     for line in text.lines().filter_map(|l| serde_json::from_str(l).ok()) {
@@ -841,7 +837,6 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
     // Rewrite only if something changed. A read-only folder just means no cache.
     if misses > 0 || fresh.files.len() != loaded {
         let _ = fs::write(root.join(CACHE_FILE), serde_json::to_vec(&fresh).unwrap());
-        let _ = fs::remove_file(root.join(".organize-cache.json")); // pre-rename cache, now unused
     }
     progress("reading", total, total);
     Ok(files)
@@ -849,7 +844,7 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
 
 // ---------- meaning embeddings (optional; model downloaded once, on request) ----------
 
-const MODEL_READY: &str = "organize-model-ready";
+const MODEL_READY: &str = "flocksort-model-ready";
 const EMBED_BATCH: usize = 32;
 const EMBED_WORDS: usize = 200;
 
@@ -917,7 +912,6 @@ fn embed_missing(files: &mut [FileInfo], keys: &[Option<String>], cache: &mut Ca
 // ---------- rules: saved "files named like this go there" decisions ----------
 
 const RULES_FILE: &str = ".flocksort-rules.json";
-const OLD_RULES_FILE: &str = ".organize-rules.json"; // name before the rename to Flocksort
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Rule {
@@ -937,12 +931,7 @@ impl Rule {
 
 /// Rules saved in the chosen folder (shared by the app and the CLI). Missing or unreadable = none.
 pub fn load_rules(root: &Path) -> Vec<Rule> {
-    // Falls back to the pre-rename file; the next save moves the rules to the new name.
-    [RULES_FILE, OLD_RULES_FILE]
-        .iter()
-        .find_map(|f| fs::read(root.join(f)).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    fs::read(root.join(RULES_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 /// Replace the folder's rules. Targets must stay inside the folder; empty word lists are dropped,
@@ -959,7 +948,6 @@ pub fn save_rules(root: &Path, rules: &[Rule]) -> Result<(), String> {
         out.push(Rule { words, family: r.family.clone(), target });
     }
     let path = root.join(RULES_FILE);
-    let _ = fs::remove_file(root.join(OLD_RULES_FILE));
     if out.is_empty() {
         return match fs::remove_file(&path) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
@@ -1480,19 +1468,13 @@ pub fn missing_dirs(root: &Path, dirs: &[String]) -> Vec<String> {
     dirs.iter().filter(|d| safe_rel(d, true).is_ok_and(|p| !root.join(p).is_dir())).cloned().collect()
 }
 
-/// Most recent undo log, by its timestamp. Logs written before the rename to Flocksort
-/// (`.organize-undo-*`) still count, so they can be undone too.
 pub fn latest_undo_log(root: &Path) -> Option<PathBuf> {
     fs::read_dir(root)
         .ok()?
         .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let stamp = [UNDO_PREFIX, OLD_UNDO_PREFIX].iter().find_map(|p| name.strip_prefix(p))?.to_string();
-            Some((stamp, e.path()))
-        })
+        .filter(|e| e.file_name().to_string_lossy().starts_with(UNDO_PREFIX))
+        .map(|e| e.path())
         .max()
-        .map(|(_, p)| p)
 }
 
 /// Reverse an apply. Failed moves, and those skipped after a cancel, stay in the log so undo can
@@ -1735,7 +1717,7 @@ mod tests {
     }
 
     #[test]
-    fn undo_log_survives_a_crash_and_reads_old_format() {
+    fn undo_log_survives_a_crash() {
         let root = std::env::temp_dir().join(format!("flocksort-undolog-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for f in ["a/1.txt", "a/2.txt", "a/3.txt"] {
@@ -1754,10 +1736,6 @@ mod tests {
         let u = undo(&root, &log, &|_, _, _| {}, &go).unwrap();
         assert_eq!((u.moved, u.errors.len()), (2, 0), "{:?}", u.errors);
         assert!(root.join("a/1.txt").exists() && root.join("a/2.txt").exists() && root.join("b/c/3.txt").exists());
-        // Old single-JSON format still undoes.
-        fs::write(&log, r#"{"moves":[["a/3.txt","b/c/3.txt"]],"created_dirs":["b","b/c"]}"#).unwrap();
-        assert_eq!(undo(&root, &log, &|_, _, _| {}, &go).unwrap().moved, 1);
-        assert!(root.join("a/3.txt").exists() && !root.join("b").exists() && !log.exists());
         // Nothing to move -> no empty log left behind.
         let r = apply(&root, &[MoveReq { src: "a/1.txt".into(), dir: "a".into() }], &[], &|_, _, _| {}, &go);
         assert_eq!(r.moved, 0);
@@ -1817,27 +1795,6 @@ mod tests {
         assert_eq!(moves.len(), 1);
         assert_eq!((moves[0].src.as_str(), moves[0].dir.as_str()), ("Downloads/Invoice_Enel_May.pdf", "Docs/Invoices"));
         assert!(rule_moves(&root, &[], &mut known, std::time::Duration::ZERO).is_empty(), "each file considered once");
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn files_from_before_the_rename_still_work() {
-        let root = std::env::temp_dir().join(format!("flocksort-rename-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("b")).unwrap();
-        fs::write(root.join("b/x.txt"), "x").unwrap();
-        fs::write(root.join(".organize-undo-1700000000000.json"), r#"{"moves":[["x.txt","b/x.txt"]],"created_dirs":["b"]}"#).unwrap();
-        fs::write(root.join(".flocksort-undo-1600000000000.json"), "").unwrap(); // older
-        let log = latest_undo_log(&root).unwrap();
-        assert!(log.ends_with(".organize-undo-1700000000000.json"), "newest by time, whatever the prefix");
-        assert_eq!(undo(&root, &log, &|_, _, _| {}, &AtomicBool::new(false)).unwrap().moved, 1);
-        assert!(root.join("x.txt").exists());
-        let rule = r#"[{"words":["enel"],"family":"Documents","target":"Bills"}]"#;
-        fs::write(root.join(OLD_RULES_FILE), rule).unwrap();
-        let rules = load_rules(&root);
-        assert_eq!(rules.len(), 1);
-        save_rules(&root, &rules).unwrap();
-        assert!(root.join(RULES_FILE).exists() && !root.join(OLD_RULES_FILE).exists(), "moved to the new name");
         fs::remove_dir_all(&root).unwrap();
     }
 
