@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod organizer;
+use organize::organizer;
 
 use serde::Serialize;
 use std::cell::Cell;
@@ -58,9 +58,9 @@ async fn pick_folder(app: AppHandle) -> Option<String> {
 }
 
 #[tauri::command]
-async fn analyze(app: AppHandle, cancel: State<'_, Cancel>, root: String, min_sim: f32, singletons: bool) -> Result<Vec<organizer::Group>, String> {
+async fn analyze(app: AppHandle, cancel: State<'_, Cancel>, root: String, opts: organizer::Opts) -> Result<Vec<organizer::Group>, String> {
     let stop = start(&cancel);
-    blocking(app, move |p| organizer::analyze(Path::new(&root), min_sim, singletons, p, &stop)).await
+    blocking(app, move |p| organizer::analyze(Path::new(&root), &opts, p, &stop)).await
 }
 
 #[tauri::command]

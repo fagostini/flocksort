@@ -14,7 +14,6 @@ use walkdir::WalkDir;
 // ponytail: O(n²) pairwise matrix per type family; above this we group by exact name signature
 // instead. Upgrade path: blocking/ANN (e.g. MinHash LSH) if real folders exceed it.
 const MAX_CLUSTER_FAMILY: usize = 6000;
-const YEAR_SPLIT_MIN: usize = 15; // new folders this big get per-year subfolders
 const MAX_TEXT_CHARS: usize = 8000;
 const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
 const UNDO_PREFIX: &str = ".organize-undo-";
@@ -466,6 +465,53 @@ fn skipped(name: &std::ffi::OsStr) -> bool {
 
 /// Progress callback: (stage, done, total). total = 0 means "unknown yet".
 /// Called for every item; the caller throttles (see main.rs).
+/// Analyze settings; every field has a default, so callers (UI, CLI) set only what they change.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Opts {
+    /// Similarity threshold for grouping (0..1).
+    pub min_sim: f32,
+    /// Sort loose top-level files with nothing similar into type folders.
+    pub singletons: bool,
+    /// A "home" folder holds at least this share of the group...
+    pub home_share: f32,
+    /// ...and the group is at least this share of that folder.
+    pub folder_share: f32,
+    /// New folders with at least this many files spanning several years get year subfolders.
+    pub year_split_min: usize,
+    /// Glob patterns (`*`, `?`, case-insensitive) for file or folder names to skip.
+    pub ignore: Vec<String>,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts { min_sim: 0.5, singletons: true, home_share: 0.5, folder_share: 1.0 / 3.0, year_split_min: 15, ignore: Vec::new() }
+    }
+}
+
+/// Case-insensitive glob match of a whole name: `*` any run, `?` one character.
+fn glob(pat: &str, name: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (pat.to_lowercase().chars().collect(), name.to_lowercase().chars().collect());
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < s.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == s[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(st) = star {
+            i = st + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|&c| c == '*')
+}
+
 pub type Progress<'a> = &'a dyn Fn(&'static str, usize, usize);
 pub const CANCELLED: &str = "cancelled";
 
@@ -487,10 +533,13 @@ fn load_cache(root: &Path) -> Cache {
         .unwrap_or_default()
 }
 
-fn scan(root: &Path, progress: Progress, cancel: &AtomicBool) -> Result<Vec<FileInfo>, String> {
+fn scan(root: &Path, ignore: &[String], progress: Progress, cancel: &AtomicBool) -> Result<Vec<FileInfo>, String> {
     // Pass 1: list files (cheap) so pass 2 can report a real percentage.
     let mut entries = Vec::new();
-    let walker = WalkDir::new(root).into_iter().filter_entry(|e| e.depth() == 0 || !skipped(e.file_name()));
+    let walker = WalkDir::new(root).into_iter().filter_entry(|e| {
+        let n = e.file_name().to_string_lossy();
+        e.depth() == 0 || !(skipped(e.file_name()) || ignore.iter().any(|p| glob(p, &n)))
+    });
     for e in walker.flatten() {
         if cancel.load(Relaxed) {
             return Err(CANCELLED.into());
@@ -703,11 +752,11 @@ fn avg_sim(members: &[usize], model: &Model) -> f32 {
 
 // ---------- proposals ----------
 
-pub fn analyze(root: &Path, min_sim: f32, singletons: bool, progress: Progress, cancel: &AtomicBool) -> Result<Vec<Group>, String> {
+pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Result<Vec<Group>, String> {
     if !root.is_dir() {
         return Err(format!("{} is not a folder", root.display()));
     }
-    let files = scan(root, progress, cancel)?;
+    let files = scan(root, &opts.ignore, progress, cancel)?;
     progress("grouping", 0, files.len());
     let names: Vec<_> = files.iter().map(|f| &f.name_tokens).collect();
     let contents: Vec<_> = files.iter().map(|f| &f.content_tokens).collect();
@@ -729,7 +778,7 @@ pub fn analyze(root: &Path, min_sim: f32, singletons: bool, progress: Progress, 
         // ponytail: progress counts matrix rows, and later rows are cheaper, so the bar speeds up
         // towards the end of each family. Count pairs instead if that bothers anyone.
         let clusters = if idx.len() <= MAX_CLUSTER_FAMILY {
-            cluster(&idx, &model, min_sim, &|i| progress("grouping", grouped + i, files.len()), cancel)?
+            cluster(&idx, &model, opts.min_sim, &|i| progress("grouping", grouped + i, files.len()), cancel)?
         } else {
             let mut sig: BTreeMap<String, Vec<usize>> = BTreeMap::new();
             for &i in &idx {
@@ -744,12 +793,12 @@ pub fn analyze(root: &Path, min_sim: f32, singletons: bool, progress: Progress, 
         for members in clusters {
             if members.len() == 1 {
                 let f = &files[members[0]];
-                if singletons && f.parent.is_empty() && fam != "Other" {
+                if opts.singletons && f.parent.is_empty() && fam != "Other" {
                     loose.entry(fam).or_default().push(FileMove { src: f.rel.clone(), sub: String::new() });
                 }
                 continue;
             }
-            if let Some(g) = propose(&members, &files, &dir_total, &model, fam) {
+            if let Some(g) = propose(&members, &files, &dir_total, &model, fam, opts) {
                 groups.push(g);
             }
         }
@@ -786,7 +835,7 @@ fn common_ancestor<'a>(dirs: impl Iterator<Item = &'a str>) -> String {
     common.unwrap_or_default().join("/")
 }
 
-fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usize>, model: &Model, fam: &str) -> Option<Group> {
+fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usize>, model: &Model, fam: &str, opts: &Opts) -> Option<Group> {
     let len = members.len();
     let mut per_dir: BTreeMap<&str, usize> = BTreeMap::new();
     for &m in members {
@@ -799,8 +848,9 @@ fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usiz
 
     // Home = a folder (not the root) holding most of the group, where the group is also a big
     // share of the folder. A messy Downloads with 2 related files out of 300 is not their home.
-    // ponytail: 1/2 and 1/3 are heuristics; expose as settings if users disagree with the results.
-    if !home.is_empty() && count >= 2 && 2 * count >= len && 3 * count >= dir_total[home] {
+    // Defaults 1/2 and 1/3 (Opts::home_share / folder_share).
+    let c = count as f32;
+    if !home.is_empty() && count >= 2 && c >= opts.home_share * len as f32 && c >= opts.folder_share * dir_total[home] as f32 {
         let mv: Vec<FileMove> = members
             .iter()
             .filter(|&&m| files[m].parent != home)
@@ -825,7 +875,7 @@ fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usiz
     let base = common_ancestor(per_dir.keys().copied());
     let target = if base.is_empty() { name } else { format!("{base}/{name}") };
     let years: HashSet<i64> = members.iter().filter_map(|&m| files[m].year).collect();
-    let by_year = len >= YEAR_SPLIT_MIN && years.len() > 1;
+    let by_year = len >= opts.year_split_min && years.len() > 1;
     let mv: Vec<FileMove> = members
         .iter()
         .map(|&m| {
@@ -1118,6 +1168,32 @@ mod tests {
     }
 
     #[test]
+    fn settings_change_grouping() {
+        assert!(glob("*.TMP", "a.tmp") && glob("backup*", "Backup 2024") && glob("?.txt", "a.txt"));
+        assert!(!glob("*.tmp", "a.tmp.pdf") && !glob("?.txt", "ab.txt"));
+        let root = std::env::temp_dir().join(format!("organize-opts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // Docs holds 2 of 3 invoices, but the invoices are only 2 of 6 files there.
+        for p in ["Docs/invoice_enel_1.pdf", "Docs/invoice_enel_2.pdf", "Docs/a.mp3", "Docs/b.mp4", "Docs/c.zip", "Docs/d.xlsx",
+                  "Downloads/invoice_enel_3.pdf", "Downloads/x.mp3", "Downloads/Backup/invoice_enel_4.pdf", "Downloads/junk.tmp"] {
+            let f = root.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "x").unwrap();
+        }
+        let go = AtomicBool::new(false);
+        let run = |o: &Opts| analyze(&root, o, &|_, _, _| {}, &go).unwrap();
+        let ignore = vec!["backup".into(), "*.TMP".into()];
+        let all = |gs: &[Group]| gs.iter().flat_map(|g| g.files.iter().map(|f| f.src.clone()).chain(g.already.clone())).collect::<Vec<_>>();
+        let strict = run(&Opts { ignore: ignore.clone(), folder_share: 0.5, ..Opts::default() });
+        assert!(!strict.iter().any(|g| g.kind == "existing"), "{strict:#?}");
+        assert!(all(&strict).iter().all(|s| !s.contains("Backup") && !s.ends_with(".tmp")), "ignored files must not appear");
+        let loose = run(&Opts { ignore, folder_share: 0.3, ..Opts::default() });
+        assert!(loose.iter().any(|g| g.kind == "existing" && g.target == "Docs"), "{loose:#?}");
+        assert!(all(&run(&Opts::default())).iter().any(|s| s.contains("Backup")));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn eml_mime_decoding() {
         let mail = "Subject: =?UTF-8?B?RmF0dHVyYQ==?= =?UTF-8?B?IGx1Y2U=?= =?ISO-8859-1?Q?_caf=E9_bar?=\r\n\
             Content-Type: multipart/mixed;\r\n boundary=\"OUT\"\r\n\r\npreamble ignored\r\n\
@@ -1149,7 +1225,7 @@ mod tests {
         fs::create_dir_all(root.join("a")).unwrap();
         fs::write(root.join("a/notes.txt"), "shopping list milk").unwrap();
         let go = AtomicBool::new(false);
-        let words = |r: &Path| scan(r, &|_, _, _| {}, &go).unwrap()[0].content_tokens.clone();
+        let words = |r: &Path| scan(r, &[], &|_, _, _| {}, &go).unwrap()[0].content_tokens.clone();
         assert_eq!(words(&root), ["shopping", "list", "milk"]);
 
         // Plant a marker in the cache: a second scan must use it instead of re-reading.
@@ -1203,7 +1279,7 @@ mod tests {
 
         let go = AtomicBool::new(false);
         let last = std::cell::RefCell::new(Vec::new());
-        let groups = analyze(&root, 0.5, true, &|s, d, t| last.borrow_mut().push((s, d, t)), &go).unwrap();
+        let groups = analyze(&root, &Opts::default(), &|s, d, t| last.borrow_mut().push((s, d, t)), &go).unwrap();
         let seen = last.borrow();
         let n = before.iter().filter(|p| root.join(p).is_file()).count();
         assert!(seen.contains(&("counting", n, 0)));
@@ -1211,7 +1287,7 @@ mod tests {
         assert_eq!(seen.last(), Some(&("grouping", n, n)));
         assert!(seen.iter().all(|&(_, d, t)| t == 0 || d <= t), "done never exceeds total");
         // cancelling stops the scan with a recognisable error
-        assert_eq!(analyze(&root, 0.5, true, &|_, _, _| {}, &AtomicBool::new(true)).unwrap_err(), CANCELLED);
+        assert_eq!(analyze(&root, &Opts::default(), &|_, _, _| {}, &AtomicBool::new(true)).unwrap_err(), CANCELLED);
         let find = |k: &str, t: &str| groups.iter().find(|g| g.kind == k && g.target == t).unwrap_or_else(|| panic!("no {k} group {t}: {groups:#?}"));
         let inv = find("existing", "Docs/Invoices");
         assert_eq!(inv.files.iter().map(|f| f.src.as_str()).collect::<Vec<_>>(), ["Downloads/Invoice_Enel_2024_01.pdf"]);

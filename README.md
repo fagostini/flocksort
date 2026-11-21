@@ -17,6 +17,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - Matches files by **name similarity**: names are split into words, and numbers, dates and noise words (`copy`, `final`, `v2`, `IMG`, `DSC`, …) are ignored, so `Invoice_Enel_2024_01.pdf` and `invoice-enel-march final.pdf` match.
 - Matches files by **content similarity**: reads text from PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB, EML, TXT, MD, CSV, TEX and RTF.
 - **Adjustable similarity threshold**: a slider sets how loose or strict the groups are.
+- **Advanced settings** (remembered): when a folder counts as a group's existing home, when year subfolders start, and name patterns to ignore (`*.tmp`, `Backup*`).
 - **Automatic group names** from the most typical words in each group (e.g. *Invoice Enel*, *Holiday Rome*).
 
 **Proposals**
@@ -51,6 +52,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - **Progress bar with stages** (Count files → Read names & contents → Group similar files) showing "1,240 of 8,500 · 14%". It appears only for jobs longer than 0.4 seconds.
 - **Cancel** a running scan (nothing changes), apply (stops before the next file; moves already done stay and can be undone) or undo (files not yet restored stay in the undo log; run Undo again to finish).
 - Responsive UI: all work runs in the background.
+- **Command-line tool** `organize-cli` (plan / apply / undo) using the same engine, for scripting and headless use.
 
 ---
 
@@ -119,6 +121,7 @@ cargo test
 2. **Adjust the settings** (optional):
    - **Similarity** (0.2–0.9, default 0.5): lower values make bigger, looser groups; higher values make smaller, stricter groups.
    - **Sort loose top-level files into type folders**: files directly in the chosen folder that are similar to nothing else go to `Documents/`, `Images/`, `Spreadsheets/`, …
+   - **Advanced**: a group joins an existing folder when that folder holds at least *X%* of the group (default 50) and the group is at least *Y%* of that folder (default 33); new folders of at least *N* files (default 15) spanning several years get year subfolders; **Ignore** takes comma-separated name patterns (`*` and `?`, case-insensitive) matched against file and folder names. **Reset** restores the defaults.
 3. **Analyze**: the folder is scanned in three stages: count files, read names & contents, group similar files. On large folders a progress bar shows the current stage and percentage; **Cancel** stops the scan without changing anything.
 4. **Review the proposals.** Each card is one group and shows:
    - its name (the most typical words in the group, e.g. *Invoice Enel*), and a switch to include or skip the whole group
@@ -137,6 +140,21 @@ cargo test
    The filter chips (*All / Join existing folder / New folder / Sort by type*) only change what you see; **Include all shown / Skip all shown** act on the visible cards.
 5. **Review & apply…**: the bottom bar shows how many files will be moved and deleted. The confirmation shows the affected folders as a tree, with +N files in, −N out, and **new** on folders that will be created, plus, in red, every file going to the Trash. Everything included is applied, whatever the current filter.
 6. **Undo last apply**: puts every moved file back where it was and removes folders the app created, if they are now empty. Repeat it to undo earlier applies. **Cancel** stops it; the files not yet restored stay in the log for the next Undo. Deleted files are not restored by Undo: restore them from your system Trash.
+
+### Command line
+
+`organize-cli` uses the same engine without a window. It never deletes, and `apply` writes the same undo log as the app.
+
+```bash
+cd src-tauri
+cargo build --release --bin organize-cli
+target/release/organize-cli plan ~/Downloads                 # show proposals, change nothing
+target/release/organize-cli plan ~/Downloads --json          # proposals as JSON
+target/release/organize-cli apply ~/Downloads --ignore '*.tmp' --sim 0.6
+target/release/organize-cli undo ~/Downloads                 # repeat to go further back
+```
+
+Options: `--sim`, `--no-loose`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C leaves the files moved so far without an undo log.
 
 ### What gets scanned
 
@@ -170,6 +188,8 @@ src-tauri/
   Cargo.toml, build.rs, tauri.conf.json, capabilities/, icons/
   src/organizer.rs   scan, grouping, proposals, apply, undo, tests
   src/main.rs        Tauri commands (thin wrapper)
+  src/lib.rs         exposes organizer to both binaries
+  src/bin/organize-cli.rs   command-line front-end
 ui/
   index.html, main.js, style.css
 ```
@@ -183,7 +203,6 @@ ui/
 - **Progress is per file, not per byte.** One huge or awkward PDF can hold the bar still for a while, and during grouping the bar speeds up towards the end of each file type.
 - **Scale:** clustering compares every pair of files within a type family. Above 6,000 files of one type it falls back to grouping files whose names contain exactly the same words (weaker grouping).
 - **PDF text extraction is best-effort.** Some PDFs (unusual fonts, broken content streams) can't be read by `pdf-extract`. The app then retries with `lopdf` on the first 2 pages, and if that fails too, groups the file by name only. Each PDF gets 10 seconds; past that it is grouped by name (the stuck parser keeps running in the background until it finishes).
-- **Fixed heuristics.** "Home" means the folder holds at least half of the group and the group is at least ⅓ of that folder; year split starts at 15 files. These rules are not configurable yet.
 - **Previews** cover formats the system web view can display (JPEG, PNG, GIF, WebP, BMP, SVG, AVIF). HEIC and RAW photos show a type badge, and there is no preview for PDFs or documents yet. Thumbnails are the full images scaled down, so groups with hundreds of large photos can be slow to scroll.
 - **Only the top 3 words** form a group's label; labels can be odd for mixed groups (just edit the target).
 - **Content formats:** XLSX reads only shared strings (not numbers or formulas). EML decodes base64, quoted-printable and encoded subjects, but non-Western charsets other than UTF-8 (e.g. Cyrillic ISO-8859-5) are read as Latin-1.
@@ -197,8 +216,7 @@ ui/
 - **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
 - **Better UI:** drag & drop files between groups, merge/split groups.
 - **More previews:** first-page PDF thumbnails, text snippets for documents, HEIC/RAW support, and cached small thumbnails for very large photo folders.
-- **Settings** for the home/year-split heuristics, ignore patterns, and custom type families.
+- **Custom type families** (which extensions count as documents, images, …).
 - **Rules & watch mode:** save accepted decisions as rules ("PDFs with *enel* go to `Docs/Invoices`") and apply them automatically to new files in `Downloads`.
 - **Scale:** approximate nearest-neighbour or MinHash blocking for folders with tens of thousands of files.
 - **Signed installers** (macOS notarisation, Windows code signing) and auto-update.
-- **CLI front-end** reusing `organizer.rs` for scripting and headless use.

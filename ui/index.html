@@ -45,6 +45,20 @@
       </label>
     </div>
     <button id="analyze" class="primary big" disabled>Analyze</button>
+    <details class="advanced">
+      <summary class="field-label">Advanced</summary>
+      <div class="adv-row">
+        <label class="adv">Existing folder holds at least
+          <input id="home-share" type="number" min="10" max="100" step="5" value="50">% of the group</label>
+        <label class="adv">and the group is at least
+          <input id="folder-share" type="number" min="0" max="100" step="5" value="33">% of that folder</label>
+        <label class="adv">Year subfolders from
+          <input id="year-split" type="number" min="2" max="9999" step="1" value="15"> files</label>
+        <label class="adv grow">Ignore
+          <input id="ignore" type="text" placeholder="e.g. *.tmp, Backup*" spellcheck="false"></label>
+        <button id="adv-reset" type="button" class="small">Reset</button>
+      </div>
+    </details>
   </section>
 
   <section id="busy" class="panel busy" hidden aria-label="Progress">

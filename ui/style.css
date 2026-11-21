@@ -43,7 +43,7 @@ p { margin: 0; }
 [data-icon] { display: inline-flex; }
 
 /* ---------- controls ---------- */
-button, select, input[type=text] {
+button, select, input[type=text], input[type=number] {
   font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm); padding: 6px 14px; transition: background .15s, border-color .15s, color .15s, opacity .15s, box-shadow .15s;
 }
@@ -58,8 +58,8 @@ button.ghost:hover:not(:disabled) { background: var(--hover); color: var(--fg); 
 button.big { padding: 9px 24px; font-weight: 600; }
 .icon-btn { display: inline-grid; place-items: center; padding: 6px; }
 .small-btn { padding: 4px 11px; font-size: 12.5px; }
-input[type=text]:hover { border-color: var(--muted); }
-input[type=text]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); outline: none; }
+input[type=text]:hover, input[type=number]:hover { border-color: var(--muted); }
+input[type=text]:focus, input[type=number]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); outline: none; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input[type=range] { accent-color: var(--accent); width: 170px; }
 
@@ -91,6 +91,13 @@ input[type=range] { accent-color: var(--accent); width: 170px; }
 
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
 .setup { display: grid; grid-template-columns: minmax(240px, 1fr) auto auto auto; gap: 16px 36px; align-items: end; padding: 18px 22px; }
+.advanced { grid-column: 1 / -1; }
+.advanced summary { cursor: pointer; width: fit-content; }
+.adv-row { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: center; margin-top: 12px; }
+.adv { display: flex; gap: 8px; align-items: center; white-space: nowrap; }
+.adv.grow { flex: 1; min-width: 240px; }
+.adv.grow input { flex: 1; }
+.adv input[type=number] { width: 72px; }
 @media (max-width: 980px) { .setup { grid-template-columns: 1fr 1fr; } #analyze { grid-column: 1 / -1; justify-self: end; } }
 .field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .field-label { font-size: 11px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }

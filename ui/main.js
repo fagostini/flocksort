@@ -161,6 +161,30 @@ $("cancel").onclick = () => {
 // ---------- setup ----------
 $("sim").oninput = () => ($("simval").value = `${Math.round($("sim").value * 100)}%`);
 
+// ---------- advanced settings (remembered) ----------
+const ADV = ["home-share", "folder-share", "year-split", "ignore"];
+const ADV_DEFAULT = Object.fromEntries(ADV.map((id) => [id, $(id).defaultValue]));
+const saveAdv = () => localStorage.setItem("advanced", JSON.stringify(Object.fromEntries(ADV.map((id) => [id, $(id).value]))));
+const savedAdv = JSON.parse(localStorage.getItem("advanced") || "{}");
+for (const id of ADV) {
+  if (id in savedAdv) $(id).value = savedAdv[id];
+  $(id).onchange = saveAdv;
+}
+$("adv-reset").onclick = () => { for (const id of ADV) $(id).value = ADV_DEFAULT[id]; saveAdv(); };
+// Out-of-range or empty numbers fall back to the field's limits / default.
+const advNum = (id) => {
+  const e = $(id), v = Number(e.value);
+  return e.value === "" || Number.isNaN(v) ? Number(ADV_DEFAULT[id]) : Math.min(Number(e.max), Math.max(Number(e.min), v));
+};
+const analyzeOpts = () => ({
+  minSim: Number($("sim").value),
+  singletons: $("single").checked,
+  homeShare: advNum("home-share") / 100,
+  folderShare: advNum("folder-share") / 100,
+  yearSplitMin: Math.round(advNum("year-split")),
+  ignore: $("ignore").value.split(",").map((s) => s.trim()).filter(Boolean),
+});
+
 $("pick").onclick = async () => {
   const p = await invoke("pick_folder");
   if (!p) return;
@@ -192,7 +216,7 @@ $("analyze").onclick = async () => {
   setStatus("");
   busy("analyze");
   try {
-    const res = await invoke("analyze", { root, minSim: Number($("sim").value), singletons: $("single").checked });
+    const res = await invoke("analyze", { root, opts: analyzeOpts() });
     const kept = loadKept();
     groups = res.map((g) => {
       const files = g.files.map((f) => ({ ...f, action: kept.has(f.src) ? "keep" : "move" }));
