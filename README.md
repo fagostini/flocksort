@@ -2,7 +2,7 @@
 
 A desktop app that helps tidy up large, messy folders. It scans a folder, groups files that belong together (by **type**, **name** and **content**) and proposes where to move them, either into a folder where similar files already live or into a new folder named after the group.
 
-- **Fully offline**: no network access, no cloud, no AI service.
+- **Fully offline**: no cloud and no AI service. The only network access is the optional one-time download of the meaning model, and only when you click **Download model**.
 - **Deletes only when you ask**: deleting is an explicit per-file choice, and deleted files go to the system Trash, so they can be recovered.
 - **You stay in control**: nothing changes until you review and confirm, and every move can be undone.
 
@@ -17,6 +17,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - Matches files by **name similarity**: names are split into words, and numbers, dates and noise words (`copy`, `final`, `v2`, `IMG`, `DSC`, …) are ignored, so `Invoice_Enel_2024_01.pdf` and `invoice-enel-march final.pdf` match.
 - Matches files by **content similarity**: reads text from PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB, EML, TXT, MD, CSV, TEX and RTF.
 - **Adjustable similarity threshold**: a slider sets how loose or strict the groups are.
+- **Group by meaning** (optional): a small multilingual AI model, run locally, also groups files that are about the same thing in different words or languages (an Italian *bolletta luce* with an English *electricity bill*).
 - **OCR for scans and photos of documents** (optional, off by default): with `tesseract` installed, images and PDFs without a text layer are read by OCR, so a scanned invoice groups with the other invoices.
 - **Advanced settings** (remembered): when a folder counts as a group's existing home, when year subfolders start, and name patterns to ignore (`*.tmp`, `Backup*`).
 - **Automatic group names** from the most typical words in each group (e.g. *Invoice Enel*, *Holiday Rome*).
@@ -131,7 +132,7 @@ cargo test
 2. **Adjust the settings** (optional):
    - **Similarity** (0.2–0.9, default 0.5): lower values make bigger, looser groups; higher values make smaller, stricter groups.
    - **Sort loose top-level files into type folders**: files directly in the chosen folder that are similar to nothing else go to `Documents/`, `Images/`, `Spreadsheets/`, …
-   - **Advanced**: a group joins an existing folder when that folder holds at least *X%* of the group (default 50) and the group is at least *Y%* of that folder (default 33); new folders of at least *N* files (default 15) spanning several years get year subfolders; **Read text from scans and photos (OCR, slow)** runs `tesseract` on images and on PDFs with no text layer (first 2 pages), in every language installed; results are cached, so only new files are slow next time. **Ignore** takes comma-separated name patterns (`*` and `?`, case-insensitive) matched against file and folder names. **Reset** restores the defaults.
+   - **Advanced**: a group joins an existing folder when that folder holds at least *X%* of the group (default 50) and the group is at least *Y%* of that folder (default 33); new folders of at least *N* files (default 15) spanning several years get year subfolders; **Read text from scans and photos (OCR, slow)** runs `tesseract` on images and on PDFs with no text layer (first 2 pages), in every language installed; results are cached, so only new files are slow next time. **Group by meaning too** asks before downloading the model (about 240 MB, once, into the app's data folder); after that it runs offline. It adds an *Understand meaning* step to Analyze (fast after the first scan, thanks to the cache). **Ignore** takes comma-separated name patterns (`*` and `?`, case-insensitive) matched against file and folder names. **Reset** restores the defaults.
 3. **Analyze**: the folder is scanned in three stages: count files, read names & contents, group similar files. On large folders a progress bar shows the current stage and percentage; **Cancel** stops the scan without changing anything.
 4. **Review the proposals.** Each card is one group and shows:
    - its name (the most typical words in the group, e.g. *Invoice Enel*), and a switch to include or skip the whole group
@@ -165,7 +166,7 @@ target/release/organize-cli apply ~/Downloads --ignore '*.tmp' --sim 0.6
 target/release/organize-cli undo ~/Downloads                 # repeat to go further back
 ```
 
-Options: `--sim`, `--no-loose`, `--ocr`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C leaves the files moved so far without an undo log.
+`organize-cli download-model` fetches the meaning model into the same folder the app uses. Options: `--sim`, `--no-loose`, `--ocr`, `--semantic`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C leaves the files moved so far without an undo log.
 
 ### What gets scanned
 
@@ -187,6 +188,7 @@ Options: `--sim`, `--no-loose`, `--ocr`, `--home-share`, `--folder-share`, `--ye
 1. **Scan**: walk the folder and collect for each file its type family (from the extension), its year, its name tokens and its content tokens.
    - Name tokens: split on `_ - . space`, camelCase and letter/digit boundaries; numbers and noise words (`copy`, `final`, `img`, `dsc`, …) are dropped. `Invoice_Enel_2024_03-final.pdf` gives `invoice enel`.
 2. **Vectorise**: separate TF-IDF vectors for names and contents. Similarity is the cosine similarity, averaged across name and content when both are available.
+   - With **Group by meaning**, each file also gets a 384-number embedding from `paraphrase-multilingual-MiniLM-L12-v2` (quantized, via `fastembed`/ONNX Runtime); a pair's similarity is the higher of the word score and the rescaled meaning score.
 3. **Cluster**: average-linkage hierarchical clustering (`kodama`) within each type family, cut at the chosen similarity.
 4. **Propose**: pick each cluster's "home" folder, or create a new folder, as described above.
 
@@ -207,7 +209,7 @@ ui/
 
 ## Limitations
 
-- **Lexical, not semantic.** Files are similar only if they share words. "bill" and "invoice", or files in different languages, won't match.
+- **Meaning grouping is opt-in.** Without it, files are similar only if they share words, so "bill" and "invoice", or files in different languages, won't match. With it, the model sees each file's name and first 200 content words (no images, no layout), and a group linked only by meaning may get a generic name like *Documents*. The model's similarity scale is calibrated once for all file types.
 - **OCR is optional and slow.** Without `tesseract`, scans and photos of documents are grouped by name only. With it, each image or scanned PDF takes about a second (first 2 pages only, 30 s limit per file), and every photo in the folder is OCR'd once, so leave it off for big photo folders.
 - **Deleted files can't be undone in the app.** "Undo last apply" only reverses moves. Trashed files must be restored from the system Trash, which on Linux may not work for files on some removable or network drives.
 - **Browse… cannot create folders reliably on every platform.** Some system dialogs offer "New folder", others don't. To create a new folder, type its name in the path field (it's created on apply).
@@ -222,7 +224,6 @@ ui/
 
 ## Possible next steps
 
-- **Semantic grouping:** an offline embedding model (e.g. the `fastembed` crate, ~80 MB ONNX model) so documents about the same topic group together even with different wording or language.
 - **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
 - **More previews:** full-size HEIC/RAW decoding.
 - **Custom type families** (which extensions count as documents, images, …).
