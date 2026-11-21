@@ -92,7 +92,7 @@ The Tauri CLI is only needed to build installers (`cargo install tauri-cli --ver
 ## Installation
 
 ```bash
-git clone <repo-url> flocksort
+git clone https://github.com/fagostini/flocksort.git
 cd flocksort/src-tauri
 cargo build --release
 ```
@@ -232,3 +232,7 @@ ui/
 - **Background watching:** watch mode runs only while the app (or `flocksort-cli watch`) is open; a system service or login item could keep it running.
 - **Scale:** approximate nearest-neighbour or MinHash blocking for folders with tens of thousands of files.
 - **Signed installers** (macOS notarisation, Windows code signing) and auto-update.
+
+## License
+
+[MIT](LICENSE)

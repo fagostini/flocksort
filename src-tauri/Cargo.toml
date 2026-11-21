@@ -3,6 +3,9 @@ name = "flocksort"
 version = "0.1.0"
 edition = "2021"
 default-run = "flocksort"
+license = "MIT"
+description = "Offline desktop app that groups similar files and proposes where to move them"
+repository = "https://github.com/fagostini/flocksort"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
