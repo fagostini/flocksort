@@ -166,7 +166,7 @@ target/release/organize-cli apply ~/Downloads --ignore '*.tmp' --sim 0.6
 target/release/organize-cli undo ~/Downloads                 # repeat to go further back
 ```
 
-`organize-cli download-model` fetches the meaning model into the same folder the app uses. Options: `--sim`, `--no-loose`, `--ocr`, `--semantic`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C leaves the files moved so far without an undo log.
+`organize-cli download-model` fetches the meaning model into the same folder the app uses. Options: `--sim`, `--no-loose`, `--ocr`, `--semantic`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C is safe: the files moved so far can be undone.
 
 ### What gets scanned
 
@@ -180,7 +180,7 @@ target/release/organize-cli undo ~/Downloads                 # repeat to go furt
 - Target folders that try to leave the chosen folder (`../`, absolute paths, or a folder outside it picked with Browse…) are rejected.
 - Deleting uses the system Trash (freedesktop Trash on Linux, Trash on macOS, Recycle Bin on Windows). Files are trashed before moves run. Only regular files inside the chosen folder can be deleted.
 - Moves across filesystems fall back to copy, then size check, then removing the original.
-- Each apply writes an undo log `.organize-undo-<timestamp>.json` in the chosen folder. If an undo partially fails (e.g. a file was moved again meanwhile) or is cancelled, the remaining entries stay in the log so you can retry.
+- Each apply writes an undo log `.organize-undo-<timestamp>.json` in the chosen folder, one line per change, written right after each move, so even a crash or forced quit mid-apply can be undone. If the log can't be written, the apply stops before moving anything else. If an undo partially fails (e.g. a file was moved again meanwhile) or is cancelled, the remaining entries stay in the log so you can retry.
 - Analyze keeps a cache `.organize-cache.json` in the chosen folder with the text read from each file (keyed by name, size and modified time, so it still applies after files are moved). Re-scans only read new or changed files. Delete the file to force a full re-read; in read-only folders nothing is cached.
 
 ## How it works

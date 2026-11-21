@@ -77,8 +77,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
         return Err("--semantic needs the model: run `organize-cli download-model` first".into());
     }
     let quiet = |_: &str, _: usize, _: usize| {};
-    // ponytail: no Ctrl-C handling; interrupting `apply` mid-way leaves moved files without an
-    // undo log for that run. Add the ctrlc crate and set this flag if that matters.
+    // No Ctrl-C handler needed: apply appends to the undo log after every change, so an
+    // interrupted run can still be undone.
     let go = AtomicBool::new(false);
     match cmd.as_str() {
         "plan" | "apply" => {

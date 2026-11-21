@@ -69,11 +69,50 @@ pub struct MoveReq {
     pub dir: String,
 }
 
+/// Undo log contents. Older versions wrote this struct as one JSON document.
 #[derive(Serialize, Deserialize, Default, Debug)]
 struct UndoLog {
     moves: Vec<(String, String)>,
     created_dirs: Vec<String>,
 }
+
+/// One undo-log line (JSON Lines). Apply appends a line right after each change, so a crash
+/// or kill mid-apply still leaves a log that undoes everything done so far.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum UndoLine {
+    Dir(String),
+    Move(String, String),
+}
+
+fn read_undo_log(path: &Path) -> Result<UndoLog, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if let Ok(old) = serde_json::from_str::<UndoLog>(&text) {
+        return Ok(old); // pre-JSON-Lines format
+    }
+    let mut log = UndoLog::default();
+    // A line cut short by a crash doesn't parse and is skipped: its change never completed.
+    for line in text.lines().filter_map(|l| serde_json::from_str(l).ok()) {
+        match line {
+            UndoLine::Dir(d) => log.created_dirs.push(d),
+            UndoLine::Move(s, d) => log.moves.push((s, d)),
+        }
+    }
+    Ok(log)
+}
+
+fn undo_lines(log: &UndoLog) -> String {
+    let dirs = log.created_dirs.iter().map(|d| UndoLine::Dir(d.clone()));
+    let moves = log.moves.iter().map(|(s, d)| UndoLine::Move(s.clone(), d.clone()));
+    dirs.chain(moves).map(|l| serde_json::to_string(&l).unwrap() + "\n").collect()
+}
+
+fn append_undo(log: &mut fs::File, line: UndoLine) -> Result<(), String> {
+    use std::io::Write;
+    log.write_all((serde_json::to_string(&line).unwrap() + "\n").as_bytes()).map_err(|e| format!("{UNDO_WRITE_FAILED}: {e}"))
+}
+
+const UNDO_WRITE_FAILED: &str = "could not write the undo log, stopped before the next file";
 
 #[derive(Serialize, Debug)]
 pub struct ApplyResult {
@@ -1219,9 +1258,22 @@ fn trash_files(root: &Path, rels: &[String], progress: Progress, cancel: &Atomic
 /// Trash first, then move. Cancelling stops before the next file; moves done so far are kept
 /// and logged for undo.
 pub fn apply(root: &Path, moves: &[MoveReq], trash: &[String], progress: Progress, cancel: &AtomicBool) -> ApplyResult {
-    let mut log = UndoLog::default();
     let mut errors = Vec::new();
     let (trashed, mut cancelled) = trash_files(root, trash, progress, cancel, &mut errors);
+    let (mut moved, mut logged) = (0, 0);
+    if moves.is_empty() {
+        return ApplyResult { moved, trashed, errors, cancelled };
+    }
+    // Created before the first change, so no file is ever moved without an undo record.
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let path = root.join(format!("{UNDO_PREFIX}{ms}.json"));
+    let mut log = match fs::OpenOptions::new().append(true).create_new(true).open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            errors.push(format!("could not create the undo log, nothing was moved: {e}"));
+            return ApplyResult { moved, trashed, errors, cancelled };
+        }
+    };
     for (i, m) in moves.iter().enumerate() {
         if cancel.load(Relaxed) {
             cancelled = true;
@@ -1248,27 +1300,30 @@ pub fn apply(root: &Path, moves: &[MoveReq], trash: &[String], progress: Progres
                     Ok(_) => return Err(format!("'{}' exists and is not a folder", cur.display())),
                     Err(_) => {
                         fs::create_dir(&p).map_err(|e| e.to_string())?;
-                        log.created_dirs.push(cur.to_string_lossy().into_owned());
+                        logged += 1;
+                        append_undo(&mut log, UndoLine::Dir(cur.to_string_lossy().into_owned()))?;
                     }
                 }
             }
             let dst = free_name(&dir, src_rel.file_name().unwrap());
             move_file(&src, &dst)?;
-            log.moves.push((src_rel.to_string_lossy().into_owned(), rel_str(root, &dst)));
-            Ok(())
+            moved += 1;
+            logged += 1;
+            append_undo(&mut log, UndoLine::Move(src_rel.to_string_lossy().into_owned(), rel_str(root, &dst)))
         })();
         if let Err(e) = r {
+            let stop = e.starts_with(UNDO_WRITE_FAILED);
             errors.push(format!("{}: {e}", m.src));
+            if stop {
+                break;
+            }
         }
     }
-    if !log.moves.is_empty() || !log.created_dirs.is_empty() {
-        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let path = root.join(format!("{UNDO_PREFIX}{ms}.json"));
-        if let Err(e) = fs::write(&path, serde_json::to_vec_pretty(&log).unwrap()) {
-            errors.push(format!("could not write undo log: {e}"));
-        }
+    drop(log);
+    if logged == 0 {
+        let _ = fs::remove_file(&path); // nothing changed: no empty log to undo
     }
-    ApplyResult { moved: log.moves.len(), trashed, errors, cancelled }
+    ApplyResult { moved, trashed, errors, cancelled }
 }
 
 /// Which of these folders (relative to root) don't exist yet. Unsafe paths are left out.
@@ -1288,7 +1343,7 @@ pub fn latest_undo_log(root: &Path) -> Option<PathBuf> {
 /// Reverse an apply. Failed moves, and those skipped after a cancel, stay in the log so undo can
 /// be run again to finish.
 pub fn undo(root: &Path, log_path: &Path, progress: Progress, cancel: &AtomicBool) -> Result<ApplyResult, String> {
-    let log: UndoLog = serde_json::from_slice(&fs::read(log_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let log = read_undo_log(log_path)?;
     let mut left = UndoLog { moves: Vec::new(), created_dirs: log.created_dirs.clone() };
     let (mut moved, mut errors, mut cancelled) = (0, Vec::new(), false);
     for (i, (src, dst)) in log.moves.iter().rev().enumerate() {
@@ -1329,7 +1384,7 @@ pub fn undo(root: &Path, log_path: &Path, progress: Progress, cancel: &AtomicBoo
         fs::remove_file(log_path).map_err(|e| e.to_string())?;
     } else {
         left.moves.reverse();
-        fs::write(log_path, serde_json::to_vec_pretty(&left).unwrap()).map_err(|e| e.to_string())?;
+        fs::write(log_path, undo_lines(&left)).map_err(|e| e.to_string())?;
     }
     Ok(ApplyResult { moved, trashed: 0, errors, cancelled })
 }
@@ -1521,6 +1576,37 @@ mod tests {
         let o = Opts { semantic: true, model_dir: Some(dir.clone()), singletons: false, ..Opts::default() };
         assert_eq!(analyze(&root, &o, &|_, _, _| {}, &go).unwrap()[0].label, "Documents", "no shared words: family name");
         assert_eq!(grouped(true), [["a/scansione_7.txt", "b/doc_19.txt"]], "cached embeddings give the same result");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn undo_log_survives_a_crash_and_reads_old_format() {
+        let root = std::env::temp_dir().join(format!("organize-undolog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for f in ["a/1.txt", "a/2.txt", "a/3.txt"] {
+            fs::create_dir_all(root.join("a")).unwrap();
+            fs::write(root.join(f), f).unwrap();
+        }
+        let go = AtomicBool::new(false);
+        let mv = |s: &str| MoveReq { src: s.into(), dir: "b/c".into() };
+        let r = apply(&root, &[mv("a/1.txt"), mv("a/2.txt"), mv("a/3.txt")], &[], &|_, _, _| {}, &go);
+        assert_eq!((r.moved, r.errors.len()), (3, 0));
+        // Simulate a kill while the last line was being written: cut it in half.
+        let log = latest_undo_log(&root).unwrap();
+        let text = fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 5, "2 folders + 3 moves, one line each:\n{text}");
+        fs::write(&log, &text[..text.len() - 12]).unwrap();
+        let u = undo(&root, &log, &|_, _, _| {}, &go).unwrap();
+        assert_eq!((u.moved, u.errors.len()), (2, 0), "{:?}", u.errors);
+        assert!(root.join("a/1.txt").exists() && root.join("a/2.txt").exists() && root.join("b/c/3.txt").exists());
+        // Old single-JSON format still undoes.
+        fs::write(&log, r#"{"moves":[["a/3.txt","b/c/3.txt"]],"created_dirs":["b","b/c"]}"#).unwrap();
+        assert_eq!(undo(&root, &log, &|_, _, _| {}, &go).unwrap().moved, 1);
+        assert!(root.join("a/3.txt").exists() && !root.join("b").exists() && !log.exists());
+        // Nothing to move -> no empty log left behind.
+        let r = apply(&root, &[MoveReq { src: "a/1.txt".into(), dir: "a".into() }], &[], &|_, _, _| {}, &go);
+        assert_eq!(r.moved, 0);
+        assert!(latest_undo_log(&root).is_none());
         fs::remove_dir_all(&root).unwrap();
     }
 
