@@ -29,7 +29,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 
 **Review & control**
 - One colour-coded card per group that reads as a sentence: **Move** *N files from X* **→ Into** *folder Y*.
-- **Image previews on demand**: off by default (fast, and nothing is loaded until you ask). Turn them on for all groups with the global **Image previews** switch (remembered between sessions) or per group with the card's **Previews** switch. A full-size viewer (←/→ to browse) is available any time by clicking an image tile.
+- **Previews on demand**: off by default (fast, and nothing is loaded until you ask). Turn them on for all groups with the global **Previews** switch (remembered between sessions) or per group with the card's **Previews** switch. Photos use the small thumbnail embedded by the camera when there is one (fast in big photo folders, and the only preview for HEIC and RAW files); documents show the first lines of their text. Previews load only as tiles scroll into view. A full-size viewer (←/→ to browse) is available any time by clicking an image tile.
 - **Side-by-side comparison**: for "join existing folder" proposals, the files already in that folder are shown under the files to move.
 - **Destination folder**: type the path, or click **Browse…** to pick a folder with the system dialog. Only folders inside the chosen folder are accepted.
 - **Collapsible cards** with a one-line summary ("5 files → Photos/Rome") when collapsed; **Expand / Collapse** all from the toolbar. With more than 12 groups, cards start collapsed so the list is easy to scan.
@@ -134,7 +134,7 @@ cargo test
    - a tile per file showing where it comes from and where it goes, with a **Move / Keep / Delete** choice (**Set all** changes the whole group)
    - for "join existing folder": the files already there, for comparison, each with **Keep / Delete**.
 
-   Previews are off by default: switch on **Image previews** in the toolbar (all groups) or **Previews** on a card (that group only).
+   Previews are off by default: switch on **Previews** in the toolbar (all groups) or on a card (that group only). Photos show an image, documents a text snippet.
    Click an image tile to open the full-size viewer: browse with ← / →, and choose Move / Keep / Delete from there too.
    Files you leave on **Keep** (or in a skipped group) when you apply are remembered for that folder: the next Analyze shows them again but already set to Keep, and groups where every file was kept start skipped, at the bottom. Set a file back to Move to forget it.
    The filter chips (*All / Join existing folder / New folder / Sort by type*) only change what you see; **Include all shown / Skip all shown** act on the visible cards.
@@ -203,7 +203,7 @@ ui/
 - **Progress is per file, not per byte.** One huge or awkward PDF can hold the bar still for a while, and during grouping the bar speeds up towards the end of each file type.
 - **Scale:** clustering compares every pair of files within a type family. Above 6,000 files of one type it falls back to grouping files whose names contain exactly the same words (weaker grouping).
 - **PDF text extraction is best-effort.** Some PDFs (unusual fonts, broken content streams) can't be read by `pdf-extract`. The app then retries with `lopdf` on the first 2 pages, and if that fails too, groups the file by name only. Each PDF gets 10 seconds; past that it is grouped by name (the stuck parser keeps running in the background until it finishes).
-- **Previews** cover formats the system web view can display (JPEG, PNG, GIF, WebP, BMP, SVG, AVIF). HEIC and RAW photos show a type badge, and there is no preview for PDFs or documents yet. Thumbnails are the full images scaled down, so groups with hundreds of large photos can be slow to scroll.
+- **Previews**: JPEG, TIFF, HEIC and RAW photos use their embedded EXIF thumbnail (small, and not rotated by the EXIF orientation); HEIC/RAW files without one show a type badge. PNG, GIF, WebP and similar are shown full size, scaled down. Documents show a text snippet, not a picture of the page.
 - **Only the top 3 words** form a group's label; labels can be odd for mixed groups (just edit the target).
 - **Content formats:** XLSX reads only shared strings (not numbers or formulas). EML decodes base64, quoted-printable and encoded subjects, but non-Western charsets other than UTF-8 (e.g. Cyrillic ISO-8859-5) are read as Latin-1.
 - **Undo only covers moves made by the app.** If files are changed by other programs between apply and undo, those entries are reported and kept for retry.
@@ -215,7 +215,7 @@ ui/
 - **OCR** for scanned PDFs and photos of documents (Tesseract).
 - **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
 - **Better UI:** drag & drop files between groups, merge/split groups.
-- **More previews:** first-page PDF thumbnails, text snippets for documents, HEIC/RAW support, and cached small thumbnails for very large photo folders.
+- **More previews:** rendered first-page PDF thumbnails, and full-size HEIC/RAW decoding.
 - **Custom type families** (which extensions count as documents, images, …).
 - **Rules & watch mode:** save accepted decisions as rules ("PDFs with *enel* go to `Docs/Invoices`") and apply them automatically to new files in `Downloads`.
 - **Scale:** approximate nearest-neighbour or MinHash blocking for folders with tens of thousands of files.

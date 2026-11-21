@@ -447,6 +447,37 @@ fn exif_year(path: &Path) -> Option<i64> {
     }
 }
 
+/// First ~`max` characters of a file's text, whitespace collapsed, for document previews.
+pub fn snippet(root: &Path, rel: &str, max: usize) -> Option<String> {
+    let path = root.join(safe_rel(rel, false).ok()?);
+    let meta = fs::metadata(&path).ok()?;
+    let ext = path.extension()?.to_str()?.to_lowercase();
+    let text = extract_text(&path, &ext, meta.len())?;
+    let mut out = String::new();
+    for w in text.split_whitespace() {
+        if out.chars().count() + w.chars().count() > max {
+            out.push('\u{2026}');
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The small JPEG preview cameras embed in EXIF (JPEG, TIFF, HEIF and TIFF-based RAW files).
+// ponytail: only the EXIF thumbnail (~160 px); HEIC files often have none, then the UI shows a badge.
+pub fn exif_thumbnail(root: &Path, rel: &str) -> Option<Vec<u8>> {
+    let f = fs::File::open(root.join(safe_rel(rel, false).ok()?)).ok()?;
+    let ex = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(f)).ok()?;
+    let at = |t| ex.get_field(t, exif::In::THUMBNAIL)?.value.get_uint(0);
+    let (off, len) = (at(exif::Tag::JPEGInterchangeFormat)? as usize, at(exif::Tag::JPEGInterchangeFormatLength)? as usize);
+    let jpeg = ex.buf().get(off..off.checked_add(len)?)?;
+    jpeg.starts_with(&[0xFF, 0xD8]).then(|| jpeg.to_vec())
+}
+
 /// Unix seconds -> calendar year (Howard Hinnant's civil_from_days).
 fn year_from_unix(secs: i64) -> i64 {
     let z = secs.div_euclid(86_400) + 719_468;
@@ -1165,6 +1196,38 @@ mod tests {
         assert_eq!(t.split_whitespace().collect::<Vec<_>>(), ["Quarterly", "budget", "forecast"]);
         assert_eq!(extract_text(&p, "xlsx", 0), None, "no sharedStrings entry -> no text");
         fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn previews_snippet_and_exif_thumbnail() {
+        let root = std::env::temp_dir().join(format!("organize-prev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "Quarterly   budget\n\nforecast for 2025 and beyond").unwrap();
+        assert_eq!(snippet(&root, "a.txt", 100).as_deref(), Some("Quarterly budget forecast for 2025 and beyond"));
+        assert_eq!(snippet(&root, "a.txt", 20).as_deref(), Some("Quarterly budget\u{2026}"));
+        assert_eq!(snippet(&root, "../a.txt", 20), None, "paths outside the root are refused");
+        assert_eq!(snippet(&root, "missing.pdf", 20), None);
+        // TIFF/EXIF with only an IFD1 thumbnail pointing at a tiny fake JPEG.
+        let thumb = [0xFF, 0xD8, 0xFF, 0xD9];
+        let mut t: Vec<u8> = b"II*\0".to_vec();
+        t.extend(8u32.to_le_bytes());
+        t.extend(0u16.to_le_bytes()); // IFD0: no entries
+        t.extend(14u32.to_le_bytes()); // -> IFD1 at 14
+        t.extend(2u16.to_le_bytes());
+        for (tag, v) in [(0x0201u16, 44u32), (0x0202, thumb.len() as u32)] {
+            t.extend(tag.to_le_bytes());
+            t.extend(4u16.to_le_bytes());
+            t.extend(1u32.to_le_bytes());
+            t.extend(v.to_le_bytes());
+        }
+        t.extend(0u32.to_le_bytes());
+        assert_eq!(t.len(), 44);
+        t.extend(thumb);
+        fs::write(root.join("photo.tif"), &t).unwrap();
+        assert_eq!(exif_thumbnail(&root, "photo.tif").as_deref(), Some(&thumb[..]));
+        assert_eq!(exif_thumbnail(&root, "a.txt"), None);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

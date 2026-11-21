@@ -59,6 +59,11 @@ const base = (p) => p.split("/").pop();
 const parent = (p) => p.split("/").slice(0, -1).join("/");
 const ext = (p) => { const n = base(p), i = n.lastIndexOf("."); return i > 0 ? n.slice(i + 1).toLowerCase() : ""; };
 const isImg = (p) => IMG.has(ext(p));
+// Photos that may carry a small EXIF thumbnail (fast for big folders; the only preview for HEIC/RAW).
+const EXIF_IMG = new Set(["jpg", "jpeg", "tif", "tiff", "heic", "heif", "dng", "cr2", "nef", "arw", "orf", "rw2", "pef", "srw"]);
+// Documents the backend can read text from (shown as a snippet).
+const TEXT = new Set(["pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "eml", "txt", "md", "csv", "tex", "rtf"]);
+const hasPreview = (p) => isImg(p) || EXIF_IMG.has(ext(p)) || TEXT.has(ext(p));
 const assetUrl = (rel) => convertFileSrc(`${root}/${rel}`);
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const where = (dir) => dir || "top folder";
@@ -77,13 +82,41 @@ function setStatus(msg, isError = false) {
 }
 
 /// Image when previews are on, otherwise (and for non-images) an extension badge.
+function fullImg(rel) {
+  const img = el("img", { src: assetUrl(rel), alt: "", loading: "lazy", decoding: "async" });
+  img.onerror = () => img.replaceWith(badge(rel));
+  return img;
+}
+
+// Run `load` once, when the node scrolls near the viewport, so only visible tiles cost anything.
+const nearView = new IntersectionObserver((entries) => entries.forEach((e) => {
+  if (e.isIntersecting) { nearView.unobserve(e.target); e.target.load(); }
+}), { rootMargin: "300px" });
+const whenVisible = (node, load) => { node.load = load; nearView.observe(node); return node; };
+
 function thumbContent(rel, preview) {
-  if (preview && isImg(rel)) {
-    const img = el("img", { src: assetUrl(rel), alt: "", loading: "lazy", decoding: "async" });
-    img.onerror = () => img.replaceWith(badge(rel));
-    return img;
+  if (!preview || !hasPreview(rel)) return badge(rel);
+  const x = ext(rel);
+  if (EXIF_IMG.has(x)) {
+    const holder = badge(rel);
+    return whenVisible(holder, async () => {
+      const buf = await invoke("thumb", { root, rel }).catch(() => null);
+      if (!holder.isConnected) return;
+      if (buf && buf.byteLength) {
+        const img = el("img", { alt: "", src: URL.createObjectURL(new Blob([buf], { type: "image/jpeg" })) });
+        img.onload = () => URL.revokeObjectURL(img.src);
+        holder.replaceWith(img);
+      } else if (isImg(rel)) holder.replaceWith(fullImg(rel));
+    });
   }
-  return badge(rel);
+  if (TEXT.has(x)) {
+    const holder = badge(rel);
+    return whenVisible(holder, async () => {
+      const text = await invoke("snippet", { root, rel }).catch(() => null);
+      if (text && holder.isConnected) holder.replaceWith(el("span", { className: "snippet", textContent: text, title: text }));
+    });
+  }
+  return fullImg(rel);
 }
 const badge = (rel) => el("span", { className: `ext fam-${ext(rel) || "file"}`, textContent: ext(rel) || "file" });
 
@@ -268,7 +301,7 @@ function renderChips() {
     b.onclick = () => { filter = k; renderChips(); applyFilter(); };
     return b;
   };
-  $("chips").replaceChildren(chip("", "All"), ...Object.entries(KIND).map(([k, v]) => chip(k, v.name)));
+  $("chips").replaceChildren(...[chip("", "All"), ...Object.entries(KIND).map(([k, v]) => chip(k, v.name))].filter(Boolean));
 }
 
 function applyFilter() {
@@ -277,7 +310,7 @@ function applyFilter() {
 
 // Global preview switch: sets every card; card switches can then override individually.
 function syncGlobalPreview() {
-  const all = cards.filter((c) => c.hasImages);
+  const all = cards.filter((c) => c.hasPreviews);
   const on = all.length ? all.every((c) => c.g.preview) : showPreviews;
   $("previews").setAttribute("aria-checked", String(on));
 }
@@ -346,11 +379,11 @@ function renderCard(g) {
       el("div", { className: "target-row" }, el("span", { className: "target-box" }, icon("folder", "folder-icon"), target), browse, tag)));
 
   // per-card tools: preview switch + set all
-  const hasImages = [...g.files, ...g.already].some((x) => isImg(x.src));
-  const cardPrev = hasImages ? previewSwitch(null, `Image previews for ${g.label}`) : null;
+  const hasPreviews = [...g.files, ...g.already].some((x) => hasPreview(x.src));
+  const cardPrev = hasPreviews ? previewSwitch(null, `Previews for ${g.label}`) : null;
   const setAll = (a) => { g.files.forEach((f) => (f.action = a)); sync(); };
   const tools = el("div", { className: "card-tools" },
-    hasImages ? el("label", { className: "tool" }, cardPrev, el("span", { className: "with-icon" }, icon("image"), "Previews")) : el("span"),
+    hasPreviews ? el("label", { className: "tool" }, cardPrev, el("span", { className: "with-icon" }, icon("image"), "Previews")) : el("span"),
     el("div", { className: "tool" }, el("span", { className: "muted small", textContent: "Set all files to" }),
       el("div", { className: "btn-group", attrs: { role: "group", "aria-label": `Set all files in ${g.label}` } },
         ...FILE_ACTIONS.map(([a, t]) => { const b = el("button", { type: "button", className: `small-btn set-${a}`, textContent: t }); b.onclick = () => setAll(a); return b; }))));
@@ -405,7 +438,7 @@ function renderCard(g) {
     sync();
   };
   if (cardPrev) cardPrev.onclick = () => { setPreview(!g.preview); syncGlobalPreview(); };
-  cards.push({ g, setPreview, hasImages, sync });
+  cards.push({ g, setPreview, hasPreviews, sync });
   setPreview(g.preview);
   sync();
   return card;

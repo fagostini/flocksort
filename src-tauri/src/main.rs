@@ -102,6 +102,19 @@ async fn undo_last(app: AppHandle, cancel: State<'_, Cancel>, root: String) -> R
     .await
 }
 
+/// Text preview for a document tile (read on demand, off the UI thread).
+#[tauri::command]
+async fn snippet(root: String, rel: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || organizer::snippet(Path::new(&root), &rel, 280)).await.ok().flatten()
+}
+
+/// Embedded EXIF thumbnail as raw JPEG bytes; empty if the photo has none.
+#[tauri::command]
+async fn thumb(root: String, rel: String) -> tauri::ipc::Response {
+    let jpeg = tauri::async_runtime::spawn_blocking(move || organizer::exif_thumbnail(Path::new(&root), &rel)).await.ok().flatten();
+    tauri::ipc::Response::new(jpeg.unwrap_or_default())
+}
+
 #[tauri::command]
 fn cancel(cancel: State<Cancel>) {
     cancel.0.store(true, Relaxed);
@@ -121,7 +134,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Cancel::default())
-        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs])
+        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb])
         .run(tauri::generate_context!())
         .expect("error while running Organize");
 }
