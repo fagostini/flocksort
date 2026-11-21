@@ -295,9 +295,26 @@ async function refreshUndo() {
 
 // ---------- rules (saved in the folder as .organize-rules.json) ----------
 let rules = [];
+// Watch is per session and per folder: off at start, and stopped when the folder changes or no rules remain.
+let watchedRoot = "";
+function setWatch(on) {
+  $("watch").checked = on;
+  watchedRoot = on ? root : "";
+  invoke("watch", { root: root || "", ignore: analyzeOpts().ignore, on }).catch((e) => setStatus(`Watch failed: ${e}`, true));
+}
+$("watch").onchange = () => {
+  setWatch($("watch").checked);
+  setStatus($("watch").checked ? "Watching: new files matching your rules will be moved here automatically." : "Stopped watching.");
+};
+listen("auto-moved", ({ payload }) => {
+  report(`Watch moved ${plural(payload.moved, "new file")} by your rules. Undo puts ${payload.moved === 1 ? "it" : "them"} back.`, payload.errors);
+  refreshUndo();
+});
+
 async function refreshRules() {
   rules = root ? await invoke("rules", { root }).catch(() => []) : [];
   $("rules").hidden = !rules.length;
+  if (watchedRoot && (watchedRoot !== root || !rules.length)) setWatch(false);
   $("rules-list").replaceChildren(...rules.map((r, i) => {
     const forget = el("button", { type: "button", className: "small", textContent: "Forget",
       attrs: { "aria-label": `Forget rule ${r.words.join(" ")}` } });
@@ -735,7 +752,7 @@ $("undo").onclick = async () => {
     const r = await invoke("undo_last", { root });
     clearResults();
     const rest = r.cancelled ? ' Stopped early: click "Undo last apply" again to restore the rest.' : "";
-    report(`Restored ${plural(r.moved, "file")} to their original location.${rest}`, r.errors);
+    report(`Restored ${plural(r.moved, "file")} to ${r.moved === 1 ? "its" : "their"} original location.${rest}`, r.errors);
   } catch (e) {
     setStatus(`Undo failed: ${e}`, true);
   }

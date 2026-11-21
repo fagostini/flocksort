@@ -718,14 +718,60 @@ fn load_cache(root: &Path) -> Cache {
         .unwrap_or_default()
 }
 
+/// Everything under `root` except hidden/dev folders and ignored names (dirs and files).
+fn walk<'a>(root: &Path, ignore: &'a [String]) -> impl Iterator<Item = walkdir::DirEntry> + 'a {
+    WalkDir::new(root)
+        .into_iter()
+        .filter_entry(move |e| {
+            let n = e.file_name().to_string_lossy();
+            e.depth() == 0 || !(skipped(e.file_name()) || ignore.iter().any(|p| glob(p, &n)))
+        })
+        .flatten()
+}
+
+// ---------- watch: apply rules to files that arrive while watching ----------
+
+/// How long a new file must stay unchanged before watch moves it (lets downloads finish).
+pub const WATCH_SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Files present now (relative paths). Watch never touches these, only files that arrive later.
+pub fn watch_snapshot(root: &Path, ignore: &[String]) -> HashSet<String> {
+    walk(root, ignore).filter(|e| e.file_type().is_file()).map(|e| rel_str(root, e.path())).collect()
+}
+
+/// Moves the folder's rules call for, among files not in `known` that have been unchanged for
+/// `settle`. Each file is considered once: it joins `known` as soon as it has settled.
+// ponytail: polls with a directory walk (names and mtimes only). Use the notify crate if watched
+// folders get huge.
+pub fn rule_moves(root: &Path, ignore: &[String], known: &mut HashSet<String>, settle: std::time::Duration) -> Vec<MoveReq> {
+    let rules = load_rules(root);
+    let now = SystemTime::now();
+    let mut moves = Vec::new();
+    for e in walk(root, ignore).filter(|e| e.file_type().is_file()) {
+        let rel = rel_str(root, e.path());
+        if known.contains(&rel) {
+            continue;
+        }
+        let age = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| now.duration_since(t).ok());
+        if age.is_none_or(|a| a < settle) {
+            continue; // still being written (or clock skew): look again next time
+        }
+        known.insert(rel.clone());
+        let path = Path::new(&rel);
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+        let tokens = name_tokens(path.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
+        let parent = path.parent().and_then(Path::to_str).unwrap_or("");
+        if let Some(r) = rules.iter().find(|r| r.matches(family(&ext), &tokens)).filter(|r| r.target != parent) {
+            moves.push(MoveReq { src: rel, dir: r.target.clone() });
+        }
+    }
+    moves
+}
+
 fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Result<Vec<FileInfo>, String> {
     // Pass 1: list files (cheap) so pass 2 can report a real percentage.
     let mut entries = Vec::new();
-    let walker = WalkDir::new(root).into_iter().filter_entry(|e| {
-        let n = e.file_name().to_string_lossy();
-        e.depth() == 0 || !(skipped(e.file_name()) || opts.ignore.iter().any(|p| glob(p, &n)))
-    });
-    for e in walker.flatten() {
+    for e in walk(root, &opts.ignore) {
         if cancel.load(Relaxed) {
             return Err(CANCELLED.into());
         }
@@ -1733,6 +1779,29 @@ mod tests {
         assert!(!gs.iter().any(|g| g.kind != "rule" && g.files.iter().any(|f| f.src.contains("nvoice") && f.src.ends_with(".pdf"))));
         save_rules(&root, &[]).unwrap();
         assert!(!root.join(RULES_FILE).exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn watch_moves_only_new_settled_rule_matches() {
+        let root = std::env::temp_dir().join(format!("organize-watch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mk = |p: &str| {
+            let f = root.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "x").unwrap();
+        };
+        mk("Archive/invoice_enel_2019.pdf"); // there before watching: never touched
+        save_rules(&root, &[Rule { words: vec!["invoice".into(), "enel".into()], family: "Documents".into(), target: "Docs/Invoices".into() }]).unwrap();
+        let mut known = watch_snapshot(&root, &[]);
+        mk("Downloads/Invoice_Enel_May.pdf");
+        mk("Downloads/holiday.jpg");
+        mk("Docs/Invoices/invoice_enel_june.pdf"); // already where the rule wants it
+        assert!(rule_moves(&root, &[], &mut known, WATCH_SETTLE).is_empty(), "too fresh: wait for it to settle");
+        let moves = rule_moves(&root, &[], &mut known, std::time::Duration::ZERO);
+        assert_eq!(moves.len(), 1);
+        assert_eq!((moves[0].src.as_str(), moves[0].dir.as_str()), ("Downloads/Invoice_Enel_May.pdf", "Docs/Invoices"));
+        assert!(rule_moves(&root, &[], &mut known, std::time::Duration::ZERO).is_empty(), "each file considered once");
         fs::remove_dir_all(&root).unwrap();
     }
 

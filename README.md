@@ -38,6 +38,7 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - Per-file **Move / Keep / Delete** choice, **Set all** per group, per-group on/off switch, bulk include/skip, and filter chips by proposal type.
 - **Edit groups**: drag a file onto another card to move it there, or use the file's **Group…** menu (keyboard-friendly), which also offers **New group** to split it off. **Merge into…** on a card moves all its files into another group. Moved files go into the destination group's folder.
 - **Rules**: tick **Remember** on a group and, after you apply, files of that type whose names contain the same words (e.g. *invoice enel*) are proposed for that folder on every later Analyze, first and in their own *Matches your rule* cards. You still review everything. Rules live in the folder (`.organize-rules.json`); see or forget them under **Advanced**, or with `organize-cli rules`.
+- **Watch mode** (optional, while the app is open): **Watch this folder** moves *new* files that match a rule automatically, once they've been unchanged for a minute. Files that were there when watching started are never touched, nothing is deleted or overwritten, and each batch can be undone like any apply. `organize-cli watch <folder>` does the same from a terminal.
 - **Remembers kept files** per folder: files you chose to keep are pre-set to Keep on the next scan.
 - **Delete duplicates**: files already in the destination can be marked **Delete** too, e.g. after spotting a duplicate in the comparison row.
 - Running total at the bottom ("11 files will be moved into 4 folders · 1 file will be deleted") and a confirmation dialog with a before/after folder tree (files in and out per folder, folders to be created marked **new**) and, separately in red, every file to delete.
@@ -228,6 +229,6 @@ ui/
 - **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
 - **More previews:** full-size HEIC/RAW decoding.
 - **Custom type families** (which extensions count as documents, images, …).
-- **Watch mode:** apply saved rules automatically to new files arriving in `Downloads` (rules exist; today they only propose).
+- **Background watching:** watch mode runs only while the app (or `organize-cli watch`) is open; a system service or login item could keep it running.
 - **Scale:** approximate nearest-neighbour or MinHash blocking for folders with tens of thousands of files.
 - **Signed installers** (macOS notarisation, Windows code signing) and auto-update.

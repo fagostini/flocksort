@@ -5,11 +5,14 @@ use std::sync::atomic::AtomicBool;
 
 const USAGE: &str = "usage: organize-cli <plan|apply|undo> <folder> [options]
        organize-cli rules <folder> [--forget <n>]
+       organize-cli watch <folder> [--ignore <glob>]...
        organize-cli download-model
 
   plan    show the proposals (changes nothing)
   apply   move every proposed file and write an undo log (never deletes)
   undo    reverse the last apply in <folder>; repeat to go further back
+  watch   keep running; move files that arrive later and match a rule (after 60 s unchanged).
+          Each batch is a normal apply, so `undo` reverses it. Stop with Ctrl-C.
   rules   list the folder's saved rules (made in the app); --forget <n> deletes rule n
   download-model   fetch the meaning model (~240 MB, once) used by --semantic
 
@@ -58,6 +61,29 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     let (Some(cmd), Some(root)) = (args.first(), args.get(1)) else { return Err(USAGE.into()) };
     let root = Path::new(root);
+    if cmd == "watch" {
+        let ignore: Vec<String> = args[2..].windows(2).filter(|w| w[0] == "--ignore").map(|w| w[1].clone()).collect();
+        if organizer::load_rules(root).is_empty() {
+            return Err("No rules in this folder yet: make some in the app (Remember on a group) first.".into());
+        }
+        let mut known = organizer::watch_snapshot(root, &ignore);
+        eprintln!("Watching {} for new files that match a rule (Ctrl-C to stop)...", root.display());
+        let never = AtomicBool::new(false);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let moves = organizer::rule_moves(root, &ignore, &mut known, organizer::WATCH_SETTLE);
+            if moves.is_empty() {
+                continue;
+            }
+            for m in &moves {
+                println!("{} -> {}/", m.src, m.dir);
+            }
+            let r = organizer::apply(root, &moves, &[], &|_, _, _| {}, &never);
+            for e in &r.errors {
+                eprintln!("  problem: {e}");
+            }
+        }
+    }
     if cmd == "rules" {
         let mut rules = organizer::load_rules(root);
         if let Some(n) = args.get(2).filter(|a| *a == "--forget").and(args.get(3)) {

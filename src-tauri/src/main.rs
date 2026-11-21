@@ -11,6 +11,51 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
+/// Stop flag of the running folder watch, if any.
+#[derive(Default)]
+struct Watching(std::sync::Mutex<Option<Arc<AtomicBool>>>);
+
+#[derive(Serialize, Clone)]
+struct AutoMoved {
+    moved: usize,
+    errors: Vec<String>,
+}
+
+/// Start (or stop, with `on: false`) watching `root`: every 30 s, files that arrived since the
+/// watch started, have settled, and match a saved rule are moved with a normal, undoable apply.
+#[tauri::command]
+fn watch(app: AppHandle, watching: State<Watching>, root: String, ignore: Vec<String>, on: bool) {
+    let mut cur = watching.0.lock().unwrap();
+    if let Some(stop) = cur.take() {
+        stop.store(true, Relaxed);
+    }
+    if !on {
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    *cur = Some(stop.clone());
+    std::thread::spawn(move || {
+        let root = PathBuf::from(root);
+        let mut known = organizer::watch_snapshot(&root, &ignore);
+        let never = AtomicBool::new(false);
+        // ponytail: an auto-apply can race a manual apply/undo started at the same moment; both
+        // only move files that still exist, and each keeps its own undo log.
+        while !stop.load(Relaxed) {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_secs(1));
+                if stop.load(Relaxed) {
+                    return;
+                }
+            }
+            let moves = organizer::rule_moves(&root, &ignore, &mut known, organizer::WATCH_SETTLE);
+            if !moves.is_empty() {
+                let r = organizer::apply(&root, &moves, &[], &|_, _, _| {}, &never);
+                let _ = app.emit("auto-moved", AutoMoved { moved: r.moved, errors: r.errors });
+            }
+        }
+    });
+}
+
 /// Shared "stop" flag for the running scan/apply/undo; set by the `cancel` command.
 #[derive(Default)]
 struct Cancel(Arc<AtomicBool>);
@@ -171,7 +216,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Cancel::default())
-        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb, tools, download_model, rules, set_rules])
+        .manage(Watching::default())
+        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb, tools, download_model, rules, set_rules, watch])
         .run(tauri::generate_context!())
         .expect("error while running Organize");
 }
