@@ -897,9 +897,13 @@ pub struct ModelSpec {
 
 pub const MODELS: [ModelSpec; 2] = [
     ModelSpec { id: "small", kind: fastembed::EmbeddingModel::ParaphraseMLMiniLML12V2Q, folder: "model", mb: 241, prefix: "", sem: (SEM_FLOOR, SEM_CEIL) },
-    // ponytail: E5 cosines sit high (unrelated ~0.75); floor/ceil are estimates, not measured like
-    // the small model's. Run `FLOCKSORT_MODEL=large cargo test -- --ignored semantic` to calibrate.
-    ModelSpec { id: "large", kind: fastembed::EmbeddingModel::MultilingualE5Base, folder: "model-large", mb: 1075, prefix: "query: ", sem: (0.78, 0.9) },
+    // Measured (FLOCKSORT_MODEL=large semantic_calibration): E5 cosines sit high and close together.
+    // Unrelated topics 0.74-0.78 (0.784 as real files), same topic in other words or languages
+    // 0.86-0.91 (0.841 for the Italian/English bill files). Floor just above the unrelated ones,
+    // ceiling so that bill pair scores ~0.57, above the default 0.5 grouping threshold.
+    // ponytail: the gap is only ~0.06 (small model: ~0.37), from 11 pairs; widen the sample if
+    // large-model groups look too eager or too shy.
+    ModelSpec { id: "large", kind: fastembed::EmbeddingModel::MultilingualE5Base, folder: "model-large", mb: 1075, prefix: "query: ", sem: (0.79, 0.88) },
 ];
 
 /// Spec for a model id; unknown ids fall back to the small model.
@@ -1945,6 +1949,13 @@ mod tests {
             let o = Opts { semantic, model: ms.id.into(), model_dir: Some(base.clone()), singletons: false, ..Opts::default() };
             analyze(&root, &o, &|_, _, _| {}, &go).unwrap().iter().map(|g| { let mut f: Vec<_> = g.files.iter().map(|f| f.src.clone()).collect(); f.sort(); f }).collect::<Vec<_>>()
         };
+        // the same pair as real files (name words + content), as Analyze embeds them
+        let o = Opts { semantic: true, model: ms.id.into(), model_dir: Some(base.clone()), ..Opts::default() };
+        let files = scan(&root, &o, &|_, _, _| {}, &go).unwrap();
+        let emb = |n: &str| files.iter().find(|f| f.rel.ends_with(n)).unwrap().embedding.clone().unwrap();
+        let (x, y, z) = (emb("scansione_7.txt"), emb("doc_19.txt"), emb("notes_3.txt"));
+        let dot = |a: &Vec<f32>, b: &Vec<f32>| a.iter().zip(b).map(|(p, q)| p * q).sum::<f32>();
+        eprintln!("files: bills {:.3}, bill vs recipe {:.3}, {:.3}", dot(&x, &y), dot(&x, &z), dot(&y, &z));
         assert!(grouped(false).is_empty());
         assert_eq!(grouped(true), [["a/scansione_7.txt", "b/doc_19.txt"]]);
         let o = Opts { semantic: true, model: ms.id.into(), model_dir: Some(base.clone()), singletons: false, ..Opts::default() };
