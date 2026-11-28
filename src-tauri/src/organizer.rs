@@ -40,6 +40,8 @@ struct FileInfo {
     name_tokens: Vec<String>,
     content_tokens: Vec<String>,
     embedding: Option<Vec<f32>>,
+    /// Folder unit: number of files inside (0 = a plain file).
+    files_in: usize,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -63,6 +65,8 @@ pub struct Group {
     pub already: Vec<String>,
     /// Name words every file in the group shares: what a rule saved from this group matches.
     pub rule_words: Vec<String>,
+    /// Members (in `files` or `already`) that are whole folders, with how many files they hold.
+    pub dirs: BTreeMap<String, usize>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -607,13 +611,13 @@ fn ocr_text(path: &Path, ext: &str) -> Option<String> {
 }
 
 /// First page of a PDF rendered as a small PNG (needs pdftoppm).
-pub fn pdf_thumbnail(root: &Path, rel: &str) -> Option<Vec<u8>> {
+pub fn pdf_thumbnail(root: &Path, rel: &str, size: u32) -> Option<Vec<u8>> {
     let path = root.join(safe_rel(rel, false).ok()?);
     if !has_pdftoppm() || !path.is_file() {
         return None;
     }
     let dir = scratch_dir()?;
-    let png = render_pdf(&path, &dir, 1, 1, &["-scale-to", "320"]).first().and_then(|p| fs::read(p).ok());
+    let png = render_pdf(&path, &dir, 1, 1, &["-scale-to", &size.to_string()]).first().and_then(|p| fs::read(p).ok());
     let _ = fs::remove_dir_all(&dir);
     png
 }
@@ -656,6 +660,11 @@ pub struct Opts {
     pub ocr: bool,
     /// Also compare files by meaning with the embedding model (must be downloaded first).
     pub semantic: bool,
+    /// Which meaning model: "small" (default) or "large" (see MODELS).
+    pub model: String,
+    /// Folders whose contents are proposed one by one ("" = the top folder, always; "*" = all).
+    /// Any other folder is proposed as a whole, judged by everything inside it.
+    pub open: Vec<String>,
     /// Where the embedding model lives; set by the app / CLI, not by the UI.
     #[serde(skip)]
     pub model_dir: Option<PathBuf>,
@@ -663,7 +672,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { min_sim: 0.5, singletons: true, home_share: 0.5, folder_share: 1.0 / 3.0, year_split_min: 15, ignore: Vec::new(), ocr: false, semantic: false, model_dir: None }
+        Opts { min_sim: 0.5, singletons: true, home_share: 0.5, folder_share: 1.0 / 3.0, year_split_min: 15, ignore: Vec::new(), ocr: false, semantic: false, open: vec!["*".into()], model: "small".into(), model_dir: None }
     }
 }
 
@@ -702,6 +711,9 @@ type CacheEntry = (Option<i64>, Vec<String>, bool, Option<Vec<f32>>);
 #[derive(Serialize, Deserialize, Default)]
 struct Cache {
     version: u32,
+    /// Meaning model the cached embeddings came from ("" = small, caches from before the choice).
+    #[serde(default)]
+    model: String,
     /// (EXIF year, content words, OCR was tried, meaning embedding)
     // ponytail: embeddings stored as JSON floats (~4 KB per file). Binary sidecar if caches get big.
     files: HashMap<String, CacheEntry>,
@@ -731,34 +743,49 @@ fn walk<'a>(root: &Path, ignore: &'a [String]) -> impl Iterator<Item = walkdir::
 /// How long a new file must stay unchanged before watch moves it (lets downloads finish).
 pub const WATCH_SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Files present now (relative paths). Watch never touches these, only files that arrive later.
-pub fn watch_snapshot(root: &Path, ignore: &[String]) -> HashSet<String> {
-    walk(root, ignore).filter(|e| e.file_type().is_file()).map(|e| rel_str(root, e.path())).collect()
+/// What watch remembers: when it started, and the files it has already looked at.
+pub struct WatchState {
+    since: SystemTime,
+    /// "name|creation time": a move (apply, undo, the user) keeps both, so a file is judged once
+    /// wherever it goes.
+    seen: HashSet<String>,
+}
+
+/// Start watching now. Only files created after this moment are ever touched, judged by their
+/// creation time, which moving a file doesn't change (unlike its path or modification time).
+/// So files that apply or undo move around never look new.
+// ponytail: needs the filesystem's creation time (statx btime on Linux); where there is none,
+// watch moves nothing rather than guess. Mtime-based fallback if someone needs such a disk.
+pub fn watch_snapshot(_root: &Path, _ignore: &[String]) -> WatchState {
+    WatchState { since: SystemTime::now(), seen: HashSet::new() }
 }
 
 /// Moves the folder's rules call for, among files not in `known` that have been unchanged for
 /// `settle`. Each file is considered once: it joins `known` as soon as it has settled.
 // ponytail: polls with a directory walk (names and mtimes only). Use the notify crate if watched
 // folders get huge.
-pub fn rule_moves(root: &Path, ignore: &[String], known: &mut HashSet<String>, settle: std::time::Duration) -> Vec<MoveReq> {
+pub fn rule_moves(root: &Path, ignore: &[String], known: &mut WatchState, settle: std::time::Duration) -> Vec<MoveReq> {
     let rules = load_rules(root);
     let now = SystemTime::now();
     let mut moves = Vec::new();
     for e in walk(root, ignore).filter(|e| e.file_type().is_file()) {
         let rel = rel_str(root, e.path());
-        if known.contains(&rel) {
+        let Some(meta) = e.metadata().ok() else { continue };
+        let Some(born) = meta.created().ok().filter(|t| *t >= known.since) else { continue }; // there before watching
+        let key = format!("{}|{}", e.file_name().to_string_lossy(), born.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        if known.seen.contains(&key) {
             continue;
         }
-        let age = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| now.duration_since(t).ok());
+        let age = meta.modified().ok().and_then(|t| now.duration_since(t).ok());
         if age.is_none_or(|a| a < settle) {
             continue; // still being written (or clock skew): look again next time
         }
-        known.insert(rel.clone());
+        known.seen.insert(key);
         let path = Path::new(&rel);
         let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
         let tokens = name_tokens(path.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
         let parent = path.parent().and_then(Path::to_str).unwrap_or("");
-        if let Some(r) = rules.iter().find(|r| r.matches(family(&ext), &tokens)).filter(|r| r.target != parent) {
+        if let Some(r) = rules.iter().find(|r| r.matches(family(&ext), &tokens)).filter(|r| !in_folder(parent, &r.target)) {
             moves.push(MoveReq { src: rel, dir: r.target.clone() });
         }
     }
@@ -781,8 +808,13 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
     let total = entries.len();
     let mut files = Vec::with_capacity(total);
     let mut old = load_cache(root);
+    // Without meaning grouping the cache keeps whichever model's vectors it has.
+    let model_id = if opts.semantic { spec(&opts.model).id } else { spec(&old.model).id };
+    if old.model.as_str() != model_id && !(old.model.is_empty() && model_id == "small") {
+        old.files.values_mut().for_each(|e| e.3 = None); // other model's vectors don't compare
+    }
     let loaded = old.files.len();
-    let mut fresh = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    let mut fresh = Cache { version: CACHE_VERSION, model: model_id.into(), files: HashMap::new() };
     let mut misses = 0;
     let mut keys = Vec::with_capacity(total); // cache key per pushed file, for embeddings below
     for (i, e) in entries.iter().enumerate() {
@@ -829,13 +861,14 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
             name_tokens: name_tokens(stem),
             content_tokens: content,
             embedding,
+            files_in: 0,
         });
     }
     if opts.semantic {
         misses += embed_missing(&mut files, &keys, &mut fresh, opts, progress, cancel)?;
     }
     // Rewrite only if something changed. A read-only folder just means no cache.
-    if misses > 0 || fresh.files.len() != loaded {
+    if misses > 0 || fresh.files.len() != loaded || old.model != fresh.model {
         let _ = fs::write(root.join(CACHE_FILE), serde_json::to_vec(&fresh).unwrap());
     }
     progress("reading", total, total);
@@ -848,13 +881,44 @@ const MODEL_READY: &str = "flocksort-model-ready";
 const EMBED_BATCH: usize = 32;
 const EMBED_WORDS: usize = 200;
 
-/// Raw cosine of this model -> the app's 0..1 similarity scale. Measured (semantic_calibration):
+/// A downloadable meaning model.
+pub struct ModelSpec {
+    pub id: &'static str,
+    kind: fastembed::EmbeddingModel,
+    /// Folder next to the small model's ("model").
+    folder: &'static str,
+    /// Download size, for the progress bar.
+    mb: usize,
+    /// Text the model expects before each input (E5 models are trained with "query: ").
+    prefix: &'static str,
+    /// Raw cosine -> 0..1 similarity: (floor, ceil), see semantic_score.
+    sem: (f32, f32),
+}
+
+pub const MODELS: [ModelSpec; 2] = [
+    ModelSpec { id: "small", kind: fastembed::EmbeddingModel::ParaphraseMLMiniLML12V2Q, folder: "model", mb: 241, prefix: "", sem: (SEM_FLOOR, SEM_CEIL) },
+    // ponytail: E5 cosines sit high (unrelated ~0.75); floor/ceil are estimates, not measured like
+    // the small model's. Run `FLOCKSORT_MODEL=large cargo test -- --ignored semantic` to calibrate.
+    ModelSpec { id: "large", kind: fastembed::EmbeddingModel::MultilingualE5Base, folder: "model-large", mb: 1075, prefix: "query: ", sem: (0.78, 0.9) },
+];
+
+/// Spec for a model id; unknown ids fall back to the small model.
+pub fn spec(id: &str) -> &'static ModelSpec {
+    MODELS.iter().find(|m| m.id == id).unwrap_or(&MODELS[0])
+}
+
+/// Where model `id` lives, given the small model's folder (`<data dir>/app.flocksort/model`).
+pub fn model_path(base: &Path, id: &str) -> PathBuf {
+    base.with_file_name(spec(id).folder)
+}
+
+/// Raw cosine of the small model -> the app's 0..1 similarity scale. Measured (semantic_calibration):
 /// unrelated topics score < 0.1, same topic in other words or languages 0.45-0.8.
 // ponytail: one global mapping; per-family calibration if some file types group too eagerly.
 const SEM_FLOOR: f32 = 0.1;
 const SEM_CEIL: f32 = 0.7;
-fn semantic_score(cos: f32) -> f32 {
-    ((cos - SEM_FLOOR) / (SEM_CEIL - SEM_FLOOR)).clamp(0.0, 1.0)
+fn semantic_score(cos: f32, (floor, ceil): (f32, f32)) -> f32 {
+    ((cos - floor) / (ceil - floor)).clamp(0.0, 1.0)
 }
 
 /// Whether the embedding model has been downloaded into `dir`.
@@ -862,17 +926,31 @@ pub fn model_ready(dir: &Path) -> bool {
     dir.join(MODEL_READY).is_file()
 }
 
-fn load_model(dir: &Path) -> Result<fastembed::TextEmbedding, String> {
-    let opts = fastembed::TextInitOptions::new(fastembed::EmbeddingModel::ParaphraseMLMiniLML12V2Q)
+fn load_model(dir: &Path, m: &ModelSpec) -> Result<fastembed::TextEmbedding, String> {
+    let opts = fastembed::TextInitOptions::new(m.kind.clone())
         .with_cache_dir(dir.to_path_buf())
         .with_show_download_progress(false);
     fastembed::TextEmbedding::try_new(opts).map_err(|e| format!("could not load the meaning model: {e}"))
 }
 
 /// Download the model into `dir` (~220 MB) and check it loads. The app's only network access.
-pub fn download_model(dir: &Path) -> Result<(), String> {
+/// Progress is reported as ("downloading", MB in the folder, expected MB).
+pub fn download_model(dir: &Path, m: &ModelSpec, progress: Progress) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    load_model(dir)?;
+    // fastembed has no progress hook, but it downloads into `dir` (".part" files while in
+    // flight), so the folder's size is the progress.
+    // ponytail: total is the measured download size (ModelSpec::mb); update it if a model changes.
+    let total = m.mb;
+    let mb = || walkdir::WalkDir::new(dir).into_iter().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum::<u64>() as usize >> 20;
+    std::thread::scope(|s| {
+        let job = s.spawn(|| load_model(dir, m));
+        while !job.is_finished() {
+            progress("downloading", mb().min(total - 1), total);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        job.join().map_err(|_| "model download crashed".to_string())
+    })??;
+    progress("downloading", total, total);
     fs::write(dir.join(MODEL_READY), "").map_err(|e| e.to_string())
 }
 
@@ -887,14 +965,15 @@ fn embed_missing(files: &mut [FileInfo], keys: &[Option<String>], cache: &mut Ca
     if todo.is_empty() {
         return Ok(0);
     }
-    let dir = opts.model_dir.as_deref().filter(|d| model_ready(d)).ok_or("The meaning model isn't downloaded yet")?;
-    let mut model = load_model(dir)?;
+    let m = spec(&opts.model);
+    let dir = opts.model_dir.as_deref().map(|d| model_path(d, m.id)).filter(|d| model_ready(d)).ok_or("The meaning model isn't downloaded yet")?;
+    let mut model = load_model(&dir, m)?;
     for (n, chunk) in todo.chunks(EMBED_BATCH).enumerate() {
         if cancel.load(Relaxed) {
             return Err(CANCELLED.into());
         }
         progress("understanding", n * EMBED_BATCH, todo.len());
-        let texts: Vec<String> = chunk.iter().map(|&i| embed_input(&files[i])).collect();
+        let texts: Vec<String> = chunk.iter().map(|&i| format!("{}{}", m.prefix, embed_input(&files[i]))).collect();
         let vecs = model.embed(texts, Some(EMBED_BATCH)).map_err(|e| e.to_string())?;
         for (&i, mut v) in chunk.iter().zip(vecs) {
             let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
@@ -1033,6 +1112,8 @@ struct Model {
     content_vocab: Vec<String>,
     /// Unit-length meaning embeddings (semantic mode only).
     emb: Vec<Option<Vec<f32>>>,
+    /// The meaning model's cosine calibration (floor, ceil).
+    sem: (f32, f32),
 }
 
 impl Model {
@@ -1041,7 +1122,7 @@ impl Model {
     fn sim(&self, a: usize, b: usize) -> f32 {
         let lexical = self.lexical_sim(a, b);
         match (&self.emb[a], &self.emb[b]) {
-            (Some(x), Some(y)) => lexical.max(semantic_score(x.iter().zip(y).map(|(p, q)| p * q).sum())),
+            (Some(x), Some(y)) => lexical.max(semantic_score(x.iter().zip(y).map(|(p, q)| p * q).sum(), self.sem)),
             _ => lexical,
         }
     }
@@ -1128,31 +1209,114 @@ fn avg_sim(members: &[usize], model: &Model) -> f32 {
 
 // ---------- proposals ----------
 
+/// Whether folder `dir` is `target` or inside it: a rule's file there (e.g. in a year subfolder)
+/// is already in place.
+fn in_folder(dir: &str, target: &str) -> bool {
+    target.is_empty() && dir.is_empty() || dir == target || (!target.is_empty() && dir.starts_with(&format!("{target}/")))
+}
+
+/// The folder `rel` (a file path) is proposed as part of: its shallowest ancestor folder that is
+/// not open while every folder above it is. None = the file is proposed on its own.
+fn unit_of(rel: &str, open: &[String]) -> Option<String> {
+    if open.iter().any(|o| o == "*") {
+        return None;
+    }
+    let mut cur = String::new();
+    for part in Path::new(rel).parent()?.iter().filter_map(|p| p.to_str()) {
+        cur = if cur.is_empty() { part.to_string() } else { format!("{cur}/{part}") };
+        if !open.contains(&cur) {
+            return Some(cur);
+        }
+    }
+    None
+}
+
+/// Folders proposed as a whole for this `open` set, with their file counts.
+pub fn closed_folders(root: &Path, ignore: &[String], open: &[String]) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for e in walk(root, ignore).filter(|e| e.file_type().is_file()) {
+        if let Some(u) = unit_of(&rel_str(root, e.path()), open) {
+            *out.entry(u).or_default() += 1;
+        }
+    }
+    out
+}
+
+/// Merge the files of each closed folder into one unit: its name plus every name, word and
+/// meaning found anywhere inside it. Its type family is the most common one inside.
+// ponytail: a folder's words are all its files' words concatenated; cap per file if huge folders
+// make vectorizing slow.
+fn fold_units(files: Vec<FileInfo>, open: &[String]) -> Vec<FileInfo> {
+    let mut out = Vec::new();
+    let mut folders: BTreeMap<String, Vec<FileInfo>> = BTreeMap::new();
+    for f in files {
+        match unit_of(&f.rel, open) {
+            Some(u) => folders.entry(u).or_default().push(f),
+            None => out.push(f),
+        }
+    }
+    for (rel, inside) in folders {
+        let mut fams: BTreeMap<&str, usize> = BTreeMap::new();
+        inside.iter().for_each(|f| *fams.entry(f.family).or_default() += 1);
+        let family = fams.iter().max_by_key(|(_, &c)| c).map(|(&f, _)| f).unwrap_or("Other");
+        let mut name_tokens = name_tokens(Path::new(&rel).file_name().and_then(|n| n.to_str()).unwrap_or(""));
+        let mut content_tokens = Vec::new();
+        let mut sum: Option<Vec<f32>> = None;
+        for f in &inside {
+            name_tokens.extend(f.name_tokens.iter().cloned());
+            content_tokens.extend(f.content_tokens.iter().cloned());
+            if let Some(e) = &f.embedding {
+                let s = sum.get_or_insert_with(|| vec![0.0; e.len()]);
+                s.iter_mut().zip(e).for_each(|(a, b)| *a += b);
+            }
+        }
+        let embedding = sum.map(|mut s| {
+            let n = s.iter().map(|x| x * x).sum::<f32>().sqrt().max(f32::EPSILON);
+            s.iter_mut().for_each(|x| *x /= n);
+            s
+        });
+        let parent = Path::new(&rel).parent().and_then(Path::to_str).unwrap_or("").to_string();
+        out.push(FileInfo { files_in: inside.len(), rel, parent, family, year: None, name_tokens, content_tokens, embedding });
+    }
+    out
+}
+
 pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Result<Vec<Group>, String> {
     if !root.is_dir() {
         return Err(format!("{} is not a folder", root.display()));
     }
-    let files = scan(root, opts, progress, cancel)?;
+    let scanned = scan(root, opts, progress, cancel)?;
+    // Files a saved rule matches go straight to its folder and skip clustering. Matched before
+    // folding, so rules also reach files inside folders kept whole; those files still count
+    // towards their folder (it's judged by, and moves, everything inside it).
+    let rules = load_rules(root);
+    let mut ruled: Vec<Vec<FileMove>> = vec![Vec::new(); rules.len()];
+    let scanned: Vec<FileInfo> = scanned
+        .into_iter()
+        .filter(|f| match rules.iter().position(|r| r.matches(f.family, &f.name_tokens)) {
+            Some(r) => {
+                if !in_folder(&f.parent, &rules[r].target) {
+                    ruled[r].push(FileMove { src: f.rel.clone(), sub: String::new() });
+                }
+                unit_of(&f.rel, &opts.open).is_some() // ruled (or in place); kept only inside a closed folder
+            }
+            None => true,
+        })
+        .collect();
+    let files = fold_units(scanned, &opts.open);
     progress("grouping", 0, files.len());
     let names: Vec<_> = files.iter().map(|f| &f.name_tokens).collect();
     let contents: Vec<_> = files.iter().map(|f| &f.content_tokens).collect();
     let (name, name_vocab) = vectorize(&names);
     let (content, content_vocab) = vectorize(&contents);
     let emb = files.iter().map(|f| f.embedding.clone().filter(|_| opts.semantic)).collect();
-    let model = Model { name, content, name_vocab, content_vocab, emb };
+    let model = Model { name, content, name_vocab, content_vocab, emb, sem: spec(&opts.model).sem };
 
-    // Files a saved rule matches go straight to its folder and skip clustering.
-    let rules = load_rules(root);
-    let mut ruled: Vec<Vec<FileMove>> = vec![Vec::new(); rules.len()];
     let mut by_family: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut dir_total: HashMap<&str, usize> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
         *dir_total.entry(&f.parent).or_default() += 1;
-        match rules.iter().position(|r| r.matches(f.family, &f.name_tokens)) {
-            Some(r) if f.parent != rules[r].target => ruled[r].push(FileMove { src: f.rel.clone(), sub: String::new() }),
-            Some(_) => {} // already where its rule wants it
-            None => by_family.entry(f.family).or_default().push(i),
-        }
+        by_family.entry(f.family).or_default().push(i);
     }
     let mut groups: Vec<Group> = rules
         .iter()
@@ -1168,6 +1332,7 @@ pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool
             files: mv,
             already: Vec::new(),
             rule_words: r.words.clone(),
+            dirs: BTreeMap::new(),
         })
         .collect();
 
@@ -1192,7 +1357,7 @@ pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool
         for members in clusters {
             if members.len() == 1 {
                 let f = &files[members[0]];
-                if opts.singletons && f.parent.is_empty() && fam != "Other" {
+                if opts.singletons && f.parent.is_empty() && f.files_in == 0 && fam != "Other" {
                     loose.entry(fam).or_default().push(FileMove { src: f.rel.clone(), sub: String::new() });
                 }
                 continue;
@@ -1215,6 +1380,7 @@ pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool
             files: mv,
             already: Vec::new(),
             rule_words: Vec::new(),
+            dirs: BTreeMap::new(),
         });
     }
     // Words shared by every file's name; a rule saved from the group matches files with all of them.
@@ -1227,6 +1393,32 @@ pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool
         }
         common.dedup();
         g.rule_words = common;
+    }
+    // Which members are folders, for the UI. Rules only match files, so none for folder groups.
+    let units: HashMap<&str, usize> = files.iter().filter(|f| f.files_in > 0).map(|f| (f.rel.as_str(), f.files_in)).collect();
+    for g in &mut groups {
+        g.dirs = g.files.iter().map(|f| f.src.as_str()).chain(g.already.iter().map(String::as_str))
+            .filter_map(|s| units.get(s).map(|&n| (s.to_string(), n))).collect();
+        if !g.dirs.is_empty() {
+            g.rule_words.clear();
+        }
+    }
+    // A destination that is (or is inside) a folder another group moves follows that folder to its
+    // new place, so files don't land in a folder that is about to leave (or recreate it).
+    // apply() moves such folders before the files headed into them.
+    // ponytail: one pass; a folder moving into a folder that itself moves isn't chased further.
+    let moved: Vec<(String, String)> = groups
+        .iter()
+        .flat_map(|g| g.files.iter().filter(|f| g.dirs.contains_key(&f.src)).map(move |f| {
+            let dir = if f.sub.is_empty() { g.target.clone() } else { format!("{}/{}", g.target, f.sub) };
+            let name = Path::new(&f.src).file_name().and_then(|n| n.to_str()).unwrap_or("");
+            (f.src.clone(), if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") })
+        }))
+        .collect();
+    for g in &mut groups {
+        if let Some((from, to)) = moved.iter().find(|(from, _)| in_folder(&g.target, from) && !g.files.iter().any(|f| &f.src == from)) {
+            g.target = format!("{to}{}", &g.target[from.len()..]);
+        }
     }
     let rank = |k: &str| match k { "rule" => 0, "existing" => 1, "new" => 2, _ => 3 };
     groups.sort_by(|a, b| rank(&a.kind).cmp(&rank(&b.kind)).then(b.score.total_cmp(&a.score)));
@@ -1261,6 +1453,29 @@ fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usiz
     // Home = a folder (not the root) holding most of the group, where the group is also a big
     // share of the folder. A messy Downloads with 2 related files out of 300 is not their home.
     // Defaults 1/2 and 1/3 (Opts::home_share / folder_share).
+    // One whole folder among loose files: the files join that folder. Also when a new folder's
+    // name would land on a member folder (it would be moved into itself).
+    let folders: Vec<usize> = members.iter().copied().filter(|&m| files[m].files_in > 0).collect();
+    let base = common_ancestor(per_dir.keys().copied());
+    let new_target = if base.is_empty() { label.clone() } else { format!("{base}/{label}") };
+    let clash = folders.iter().copied().find(|&m| new_target == files[m].rel || new_target.starts_with(&format!("{}/", files[m].rel)));
+    if let Some(h) = clash.or(if folders.len() == 1 { Some(folders[0]) } else { None }) {
+        let home = &files[h].rel;
+        let mv: Vec<FileMove> = members.iter().filter(|&&m| m != h).map(|&m| FileMove { src: files[m].rel.clone(), sub: String::new() }).collect();
+        return Some(Group {
+            label,
+            kind: "existing".into(),
+            target: home.clone(),
+            reason: format!("{} similar to what folder {home} holds", plural(mv.len(), "item")),
+            score,
+            family: fam.to_string(),
+            files: mv,
+            already: vec![home.clone()],
+            rule_words: Vec::new(),
+            dirs: BTreeMap::new(),
+        });
+    }
+
     let c = count as f32;
     if !home.is_empty() && count >= 2 && c >= opts.home_share * len as f32 && c >= opts.folder_share * dir_total[home] as f32 {
         let mv: Vec<FileMove> = members
@@ -1281,12 +1496,11 @@ fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usiz
             files: mv,
             already: members.iter().filter(|&&m| files[m].parent == home).take(12).map(|&m| files[m].rel.clone()).collect(),
             rule_words: Vec::new(),
+            dirs: BTreeMap::new(),
         });
     }
 
-    let name = label.clone();
-    let base = common_ancestor(per_dir.keys().copied());
-    let target = if base.is_empty() { name } else { format!("{base}/{name}") };
+    let target = new_target;
     let years: HashSet<i64> = members.iter().filter_map(|&m| files[m].year).collect();
     let by_year = len >= opts.year_split_min && years.len() > 1;
     let mv: Vec<FileMove> = members
@@ -1314,7 +1528,11 @@ fn propose(members: &[usize], files: &[FileInfo], dir_total: &HashMap<&str, usiz
     if by_year {
         reason += ", split by year";
     }
-    Some(Group { label, kind: "new".into(), target, reason, score, family: fam.to_string(), files: mv, already: Vec::new(), rule_words: Vec::new() })
+    Some(Group { label, kind: "new".into(), target, reason, score, family: fam.to_string(), files: mv, already: Vec::new(), rule_words: Vec::new(), dirs: BTreeMap::new() })
+}
+
+fn plural(n: usize, w: &str) -> String {
+    format!("{n} {w}{}", if n == 1 { "" } else { "s" })
 }
 
 // ---------- apply / undo ----------
@@ -1356,6 +1574,8 @@ fn free_name(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
 fn move_file(src: &Path, dst: &Path) -> Result<(), String> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
+        // ponytail: folders only move by rename; copy them across drives if anyone needs it
+        Err(e) if e.kind() == ErrorKind::CrossesDevices && src.is_dir() => Err("folder is on another drive, can't move it".into()),
         Err(e) if e.kind() == ErrorKind::CrossesDevices => {
             let copied = fs::copy(src, dst).map_err(|e| e.to_string());
             let src_len = fs::metadata(src).map(|m| m.len()).ok();
@@ -1411,6 +1631,15 @@ pub fn apply(root: &Path, moves: &[MoveReq], trash: &[String], progress: Progres
             return ApplyResult { moved, trashed, errors, cancelled };
         }
     };
+    // Order: files leaving a folder that moves, then folders, then everything else (which may be
+    // headed into a moved folder's new place, see analyze).
+    let is_dir = |m: &MoveReq| safe_rel(&m.src, false).is_ok_and(|p| root.join(p).symlink_metadata().is_ok_and(|md| md.is_dir()));
+    let dirs: Vec<&str> = moves.iter().filter(|m| is_dir(m)).map(|m| m.src.as_str()).collect();
+    let rank = |m: &MoveReq| {
+        if dirs.contains(&m.src.as_str()) { 1 } else if dirs.iter().any(|d| in_folder(Path::new(&m.src).parent().and_then(Path::to_str).unwrap_or(""), d)) { 0 } else { 2 }
+    };
+    let mut moves: Vec<&MoveReq> = moves.iter().collect();
+    moves.sort_by_key(|m| rank(m)); // stable: keeps the UI's order within each rank
     for (i, m) in moves.iter().enumerate() {
         if cancel.load(Relaxed) {
             cancelled = true;
@@ -1421,8 +1650,13 @@ pub fn apply(root: &Path, moves: &[MoveReq], trash: &[String], progress: Progres
             let src_rel = safe_rel(&m.src, false)?;
             let dir_rel = safe_rel(&m.dir, true)?;
             let src = root.join(&src_rel);
-            if !src.symlink_metadata().map(|md| md.is_file()).unwrap_or(false) {
-                return Err("file no longer exists".into());
+            let is_dir = match src.symlink_metadata() {
+                Ok(md) if md.is_file() => false,
+                Ok(md) if md.is_dir() => true,
+                _ => return Err("file no longer exists".into()),
+            };
+            if is_dir && dir_rel.starts_with(&src_rel) {
+                return Err("a folder can't be moved into itself".into());
             }
             let dir = root.join(&dir_rel);
             if src.parent() == Some(dir.as_path()) {
@@ -1495,7 +1729,7 @@ pub fn undo(root: &Path, log_path: &Path, progress: Progress, cancel: &AtomicBoo
             if s.symlink_metadata().is_ok() {
                 return Err("original location is occupied by another file".into());
             }
-            if !d.is_file() {
+            if !d.is_file() && !d.is_dir() {
                 return Err("moved file is missing".into());
             }
             if let Some(p) = s.parent() {
@@ -1661,18 +1895,22 @@ mod tests {
             assert!(w.contains(&"electricity".to_string()) && w.contains(&"invoice".to_string()), "{rel}: {w:?}");
         }
         assert_eq!(on, words(&Opts { ocr: true, ..Opts::default() }), "cached result is reused");
-        let png = pdf_thumbnail(&root, "scan.pdf").unwrap();
+        let png = pdf_thumbnail(&root, "scan.pdf", 320).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Downloads the ~220 MB model into target/model on first run: `cargo test -- --ignored semantic`.
+    /// Downloads the model into target/ on first run: `cargo test -- --ignored semantic`
+    /// (`FLOCKSORT_MODEL=large` for the large one).
     #[test]
     #[ignore]
     fn semantic_calibration() {
-        let dir = std::env::current_dir().unwrap().join("target/model-q");
-        download_model(&dir).unwrap();
-        let mut m = load_model(&dir).unwrap();
+        let ms = spec(&std::env::var("FLOCKSORT_MODEL").unwrap_or_default());
+        // Opts.model_dir names the small model's folder; model_path() finds the chosen one from it.
+        let base = std::env::current_dir().unwrap().join("target/model");
+        let dir = model_path(&base, ms.id);
+        download_model(&dir, ms, &|_, _, _| {}).unwrap();
+        let mut m = load_model(&dir, ms).unwrap();
         let pairs = [
             ("electricity bill enel march total due", "bolletta luce enel marzo importo da pagare"),
             ("invoice electricity supplier payment", "bill power company amount owed"),
@@ -1685,12 +1923,11 @@ mod tests {
             ("tax return 2023 income", "dog vaccination veterinary record"),
         ];
         for (a, b) in pairs {
-            let v = m.embed(vec![a, b], None).unwrap();
+            let v = m.embed(vec![format!("{}{a}", ms.prefix), format!("{}{b}", ms.prefix)], None).unwrap();
             let n = |x: &Vec<f32>| x.iter().map(|p| p * p).sum::<f32>().sqrt();
             let cos = v[0].iter().zip(&v[1]).map(|(p, q)| p * q).sum::<f32>() / (n(&v[0]) * n(&v[1]));
-            eprintln!("{cos:.3} -> {:.3}  {a} | {b}", semantic_score(cos));
+            eprintln!("{cos:.3} -> {:.3}  {a} | {b}", semantic_score(cos, ms.sem));
         }
-        // End to end: an Italian and an English bill only group in semantic mode.
         let root = std::env::temp_dir().join(format!("flocksort-sem-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for (p, body) in [
@@ -1705,12 +1942,12 @@ mod tests {
         }
         let go = AtomicBool::new(false);
         let grouped = |semantic| {
-            let o = Opts { semantic, model_dir: Some(dir.clone()), singletons: false, ..Opts::default() };
+            let o = Opts { semantic, model: ms.id.into(), model_dir: Some(base.clone()), singletons: false, ..Opts::default() };
             analyze(&root, &o, &|_, _, _| {}, &go).unwrap().iter().map(|g| { let mut f: Vec<_> = g.files.iter().map(|f| f.src.clone()).collect(); f.sort(); f }).collect::<Vec<_>>()
         };
         assert!(grouped(false).is_empty());
         assert_eq!(grouped(true), [["a/scansione_7.txt", "b/doc_19.txt"]]);
-        let o = Opts { semantic: true, model_dir: Some(dir.clone()), singletons: false, ..Opts::default() };
+        let o = Opts { semantic: true, model: ms.id.into(), model_dir: Some(base.clone()), singletons: false, ..Opts::default() };
         assert_eq!(analyze(&root, &o, &|_, _, _| {}, &go).unwrap()[0].label, "Documents", "no shared words: family name");
         assert_eq!(grouped(true), [["a/scansione_7.txt", "b/doc_19.txt"]], "cached embeddings give the same result");
         fs::remove_dir_all(&root).unwrap();
@@ -1787,6 +2024,10 @@ mod tests {
         mk("Archive/invoice_enel_2019.pdf"); // there before watching: never touched
         save_rules(&root, &[Rule { words: vec!["invoice".into(), "enel".into()], family: "Documents".into(), target: "Docs/Invoices".into() }]).unwrap();
         let mut known = watch_snapshot(&root, &[]);
+        std::thread::sleep(std::time::Duration::from_millis(50)); // filesystem clocks are coarse
+        // moved after watching started (e.g. by undo): keeps its creation time, so not new
+        fs::create_dir_all(root.join("Downloads")).unwrap();
+        fs::rename(root.join("Archive/invoice_enel_2019.pdf"), root.join("Downloads/invoice_enel_2019.pdf")).unwrap();
         mk("Downloads/Invoice_Enel_May.pdf");
         mk("Downloads/holiday.jpg");
         mk("Docs/Invoices/invoice_enel_june.pdf"); // already where the rule wants it
@@ -1795,6 +2036,9 @@ mod tests {
         assert_eq!(moves.len(), 1);
         assert_eq!((moves[0].src.as_str(), moves[0].dir.as_str()), ("Downloads/Invoice_Enel_May.pdf", "Docs/Invoices"));
         assert!(rule_moves(&root, &[], &mut known, std::time::Duration::ZERO).is_empty(), "each file considered once");
+        // ...even after something else moves it to a new path
+        fs::rename(root.join("Downloads/Invoice_Enel_May.pdf"), root.join("Invoice_Enel_May.pdf")).unwrap();
+        assert!(rule_moves(&root, &[], &mut known, std::time::Duration::ZERO).is_empty(), "moved file isn't new");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1881,6 +2125,73 @@ mod tests {
         assert!(safe_rel("/etc", true).is_err());
         assert!(safe_rel("", false).is_err());
         assert!(safe_rel("Docs/Invoices/", true).is_ok());
+    }
+
+    #[test]
+    fn closed_folders_move_whole_and_attract_loose_files() {
+        let root = std::env::temp_dir().join(format!("flocksort-units-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for p in ["Invoices/2023/invoice_enel_01.pdf", "Invoices/2023/invoice_enel_02.pdf", "Invoices/invoice_enel_03.pdf",
+            "invoice_enel_04.pdf", "Trips/rome/holiday_rome_1.jpg", "Trips/rome/holiday_rome_2.jpg", "Trips/rome/holiday_rome_3.jpg"] {
+            let f = root.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "x").unwrap();
+        }
+        assert_eq!(unit_of("Invoices/2023/a.pdf", &[]), Some("Invoices".into()));
+        assert_eq!(unit_of("Invoices/2023/a.pdf", &["Invoices".into()]), Some("Invoices/2023".into()));
+        assert_eq!(unit_of("Invoices/a.pdf", &["Invoices".into()]), None);
+        assert_eq!(unit_of("a.pdf", &[]), None);
+        assert!(in_folder("Invoices/2023", "Invoices") && in_folder("Invoices", "Invoices"));
+        assert!(!in_folder("Invoices2", "Invoices") && !in_folder("Invoices", "") && in_folder("", ""));
+        assert_eq!(unit_of("Invoices/2023/a.pdf", &["*".into()]), None);
+        let open: Vec<String> = Vec::new();
+        assert_eq!(closed_folders(&root, &[], &open).into_iter().collect::<Vec<_>>(), [("Invoices".to_string(), 3), ("Trips".to_string(), 3)]);
+
+        let go = AtomicBool::new(false);
+        let o = Opts { open: open.clone(), singletons: false, ..Opts::default() };
+        let groups = analyze(&root, &o, &|_, _, _| {}, &go).unwrap();
+        // the loose invoice joins the Invoices folder; nothing inside a closed folder is proposed
+        let g = groups.iter().find(|g| g.target == "Invoices").unwrap_or_else(|| panic!("{groups:#?}"));
+        assert_eq!(g.kind, "existing");
+        assert_eq!(g.files.iter().map(|f| f.src.as_str()).collect::<Vec<_>>(), ["invoice_enel_04.pdf"]);
+        assert_eq!(g.dirs.get("Invoices"), Some(&3));
+        assert!(groups.iter().flat_map(|g| &g.files).all(|f| !f.src.contains('/')), "{groups:#?}");
+
+        // a saved rule still reaches a file inside a folder kept whole
+        save_rules(&root, &[Rule { words: vec!["holiday".into()], family: "Images".into(), target: "Photos".into() }]).unwrap();
+        let groups = analyze(&root, &o, &|_, _, _| {}, &go).unwrap();
+        let r = groups.iter().find(|g| g.kind == "rule").unwrap_or_else(|| panic!("{groups:#?}"));
+        assert_eq!(r.files.len(), 3);
+        assert!(r.files.iter().all(|f| f.src.starts_with("Trips/rome/")));
+        // ...and those files still count towards their folder kept whole
+        let t = groups.iter().flat_map(|g| g.dirs.iter()).find(|(d, _)| *d == "Trips");
+        assert!(t.is_none_or(|(_, &n)| n == 3), "{groups:#?}");
+        assert_eq!(closed_folders(&root, &[], &open).get("Trips"), Some(&3));
+        fs::remove_file(root.join(RULES_FILE)).unwrap();
+
+        // folders move by rename and come back with undo; never into themselves
+        let before = tree(&root);
+        let r = apply(&root, &[MoveReq { src: "Trips".into(), dir: "Archive".into() }, MoveReq { src: "Invoices".into(), dir: "Invoices/x".into() }], &[], &|_, _, _| {}, &go);
+        assert_eq!(r.moved, 1);
+        assert!(r.errors[0].contains("into itself"), "{:?}", r.errors);
+        assert!(root.join("Archive/Trips/rome/holiday_rome_1.jpg").is_file());
+        undo(&root, &latest_undo_log(&root).unwrap(), &|_, _, _| {}, &go).unwrap();
+        assert_eq!(tree(&root), before);
+
+        // whatever order the UI sends: files leave a moving folder first, then the folder moves,
+        // then files go into its new place (no "Trips (1)", no missing sources)
+        let r = apply(&root, &[
+            MoveReq { src: "invoice_enel_04.pdf".into(), dir: "Archive/Trips".into() },
+            MoveReq { src: "Trips".into(), dir: "Archive".into() },
+            MoveReq { src: "Trips/rome/holiday_rome_1.jpg".into(), dir: "Photos".into() },
+        ], &[], &|_, _, _| {}, &go);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        for p in ["Photos/holiday_rome_1.jpg", "Archive/Trips/invoice_enel_04.pdf", "Archive/Trips/rome/holiday_rome_2.jpg"] {
+            assert!(root.join(p).is_file(), "{p}: {:?}", tree(&root));
+        }
+        undo(&root, &latest_undo_log(&root).unwrap(), &|_, _, _| {}, &go).unwrap();
+        assert_eq!(tree(&root), before);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

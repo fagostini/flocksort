@@ -66,9 +66,14 @@
           <span id="ocr-label">Read text from scans and photos (OCR, slow)</span></label>
         <label class="adv check"><input id="semantic" type="checkbox">
           <span>Group by meaning too (multilingual AI model, runs offline)</span></label>
+        <select id="model-pick" class="adv" aria-label="Meaning model">
+          <option value="small">Standard model (240 MB, fast)</option>
+          <option value="large">Large model (1.1 GB, more accurate, slower)</option>
+        </select>
+        <p id="model-where" class="adv small muted path" hidden></p>
         <button id="adv-reset" type="button" class="small">Reset</button>
         <div id="model-row" class="adv model-row" hidden>
-          <span class="small">The meaning model (about 240 MB) is downloaded once; this is the only time Flocksort goes online.</span>
+          <span class="small">The <span id="model-size">meaning model (about 240 MB)</span> is downloaded once; this is the only time Flocksort goes online.</span>
           <button id="model-get" type="button" class="small primary">Download model</button>
           <button id="model-no" type="button" class="small">Not now</button>
         </div>
@@ -93,6 +98,8 @@
 
   <p id="status" role="status" aria-live="polite"></p>
 
+  <section id="folders" class="folders" hidden aria-label="Folders kept whole"></section>
+
   <nav id="summary" class="summary" hidden aria-label="Filter proposals">
     <div id="chips" class="chips"></div>
     <div class="bulk">
@@ -100,6 +107,7 @@
         <button id="previews" type="button" class="switch sm" role="switch" aria-checked="false" aria-label="Previews for all groups"><span class="knob"></span></button>
         <span class="with-icon"><span data-icon="image"></span>Previews</span>
       </label>
+      <span id="view-all"></span>
       <span class="divider" aria-hidden="true"></span>
       <div class="btn-group" role="group" aria-label="Shown groups">
         <button id="expand-all" class="small-btn" title="Expand all shown groups">Expand</button>
@@ -139,6 +147,18 @@
       <menu>
         <button value="cancel">Cancel</button>
         <button id="confirm-ok" value="ok" class="primary">Move files</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="many-previews">
+    <form method="dialog">
+      <h2>Show all previews?</h2>
+      <p id="many-previews-text"></p>
+      <p class="muted small">Previews load as you scroll, but a big folder can still make the app slow.</p>
+      <menu>
+        <button value="cancel">Cancel</button>
+        <button value="ok" class="primary">Show previews</button>
       </menu>
     </form>
   </dialog>

@@ -155,12 +155,12 @@ async fn snippet(root: String, rel: String) -> Option<String> {
 }
 
 /// Small preview image bytes: a PDF's first page (PNG, needs pdftoppm) or a photo's embedded
-/// EXIF thumbnail (JPEG). Empty if there is none.
+/// EXIF thumbnail (JPEG). Empty if there is none. `size`: PDF page's longest side, default 320.
 #[tauri::command]
-async fn thumb(root: String, rel: String) -> tauri::ipc::Response {
+async fn thumb(root: String, rel: String, size: Option<u32>) -> tauri::ipc::Response {
     let img = tauri::async_runtime::spawn_blocking(move || {
         let root = Path::new(&root);
-        if rel.to_lowercase().ends_with(".pdf") { organizer::pdf_thumbnail(root, &rel) } else { organizer::exif_thumbnail(root, &rel) }
+        if rel.to_lowercase().ends_with(".pdf") { organizer::pdf_thumbnail(root, &rel, size.unwrap_or(320).min(4000)) } else { organizer::exif_thumbnail(root, &rel) }
     })
     .await
     .ok()
@@ -171,8 +171,13 @@ async fn thumb(root: String, rel: String) -> tauri::ipc::Response {
 /// Which optional pieces are available: OCR, PDF page rendering, the meaning model.
 #[tauri::command]
 fn tools(app: AppHandle) -> serde_json::Value {
-    let model = model_dir(&app).is_ok_and(|d| organizer::model_ready(&d));
-    serde_json::json!({ "ocr": organizer::ocr_langs(), "pdf": organizer::has_pdftoppm(), "model": model,
+    // Downloaded meaning models: id -> folder.
+    let base = model_dir(&app).ok();
+    let models: serde_json::Map<String, serde_json::Value> = organizer::MODELS
+        .iter()
+        .filter_map(|m| base.as_ref().map(|b| organizer::model_path(b, m.id)).filter(|d| organizer::model_ready(d)).map(|d| (m.id.to_string(), d.to_string_lossy().into_owned().into())))
+        .collect();
+    serde_json::json!({ "ocr": organizer::ocr_langs(), "pdf": organizer::has_pdftoppm(), "models": models,
         "version": concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_COMMIT"), ")") })
 }
 
@@ -183,9 +188,12 @@ fn model_dir(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// Download the meaning model once, only when the user clicks "Download model".
 #[tauri::command]
-async fn download_model(app: AppHandle) -> Result<(), String> {
-    let dir = model_dir(&app)?;
-    tauri::async_runtime::spawn_blocking(move || organizer::download_model(&dir)).await.map_err(|e| e.to_string())?
+async fn download_model(app: AppHandle, model: String) -> Result<String, String> {
+    let spec = organizer::spec(&model);
+    let dir = organizer::model_path(&model_dir(&app)?, spec.id);
+    let shown = dir.to_string_lossy().into_owned();
+    blocking(app, move |p| organizer::download_model(&dir, spec, p)).await?;
+    Ok(shown)
 }
 
 #[tauri::command]
@@ -203,6 +211,12 @@ fn cancel(cancel: State<Cancel>) {
     cancel.0.store(true, Relaxed);
 }
 
+/// Folders proposed as a whole (not opened), with file counts: the UI's "look inside" list.
+#[tauri::command]
+async fn folders(root: String, ignore: Vec<String>, open: Vec<String>) -> std::collections::BTreeMap<String, usize> {
+    tauri::async_runtime::spawn_blocking(move || organizer::closed_folders(Path::new(&root), &ignore, &open)).await.unwrap_or_default()
+}
+
 #[tauri::command]
 fn missing_dirs(root: String, dirs: Vec<String>) -> Vec<String> {
     organizer::missing_dirs(Path::new(&root), &dirs)
@@ -218,7 +232,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Cancel::default())
         .manage(Watching::default())
-        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, snippet, thumb, tools, download_model, rules, set_rules, watch])
+        .invoke_handler(tauri::generate_handler![pick_folder, pick_target, analyze, apply, undo_last, cancel, can_undo, missing_dirs, folders, snippet, thumb, tools, download_model, rules, set_rules, watch])
         .run(tauri::generate_context!())
         .expect("error while running Flocksort");
 }

@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 const USAGE: &str = "usage: flocksort-cli <plan|apply|undo> <folder> [options]
        flocksort-cli rules <folder> [--forget <n>]
        flocksort-cli watch <folder> [--ignore <glob>]...
-       flocksort-cli download-model
+       flocksort-cli download-model [--large]
 
   plan    show the proposals (changes nothing)
   apply   move every proposed file and write an undo log (never deletes)
@@ -14,7 +14,8 @@ const USAGE: &str = "usage: flocksort-cli <plan|apply|undo> <folder> [options]
   watch   keep running; move files that arrive later and match a rule (after 60 s unchanged).
           Each batch is a normal apply, so `undo` reverses it. Stop with Ctrl-C.
   rules   list the folder's saved rules (made in the app); --forget <n> deletes rule n
-  download-model   fetch the meaning model (~240 MB, once) used by --semantic
+  download-model   fetch the meaning model (~240 MB, once) used by --semantic;
+                   --large fetches the more accurate large model (~1.1 GB) instead
 
 options for plan / apply:
   --sim <0.2-0.9>        similarity threshold (default 0.5)
@@ -25,6 +26,7 @@ options for plan / apply:
   --ignore <glob>        skip file/folder names matching, e.g. '*.tmp' (repeatable)
   --ocr                  read text from scans and photos with tesseract (slow)
   --semantic             also group by meaning, across wording and languages (needs download-model)
+  --large                with --semantic: use the large model (needs download-model --large)
   --json                 plan only: print the proposals as JSON";
 
 fn main() {
@@ -53,9 +55,10 @@ fn model_dir() -> Option<std::path::PathBuf> {
 
 fn run(args: Vec<String>) -> Result<(), String> {
     if args.first().map(String::as_str) == Some("download-model") {
-        let dir = model_dir().ok_or("can't find the user data folder")?;
-        eprintln!("Downloading the meaning model to {} (~240 MB, once)...", dir.display());
-        organizer::download_model(&dir)?;
+        let spec = organizer::spec(if args.get(1).map(String::as_str) == Some("--large") { "large" } else { "small" });
+        let dir = organizer::model_path(&model_dir().ok_or("can't find the user data folder")?, spec.id);
+        eprintln!("Downloading the {} meaning model to {} (once)...", spec.id, dir.display());
+        organizer::download_model(&dir, spec, &|_, _, _| {})?;
         println!("Model ready.");
         return Ok(());
     }
@@ -111,13 +114,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "--no-loose" => opts.singletons = false,
             "--ocr" => opts.ocr = true,
             "--semantic" => opts.semantic = true,
+            "--large" => opts.model = "large".into(),
             "--json" => json = true,
             _ => return Err(format!("unknown option {a}\n\n{USAGE}")),
         }
     }
     opts.model_dir = model_dir();
-    if opts.semantic && !opts.model_dir.as_deref().is_some_and(organizer::model_ready) {
-        return Err("--semantic needs the model: run `flocksort-cli download-model` first".into());
+    if opts.semantic && !opts.model_dir.as_deref().is_some_and(|d| organizer::model_ready(&organizer::model_path(d, &opts.model))) {
+        let flag = if opts.model == "large" { " --large" } else { "" };
+        return Err(format!("--semantic needs the model: run `flocksort-cli download-model{flag}` first"));
     }
     let quiet = |_: &str, _: usize, _: usize| {};
     // No Ctrl-C handler needed: apply appends to the undo log after every change, so an

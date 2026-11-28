@@ -69,7 +69,7 @@ Needs Rust 1.85+ and the [platform prerequisites](#requirements). The first time
 - Per-file **Move / Keep / Delete** choice, **Set all** per group, per-group on/off switch, bulk include/skip, and filter chips by proposal type.
 - **Edit groups**: drag a file onto another card to move it there, or use the file's **Group…** menu (keyboard-friendly), which also offers **New group** to split it off. **Merge into…** on a card moves all its files into another group. Moved files go into the destination group's folder.
 - **Rules**: tick **Remember** on a group and, after you apply, files of that type whose names contain the same words (e.g. *invoice enel*) are proposed for that folder on every later Analyze, first and in their own *Matches your rule* cards. You still review everything. Rules live in the folder (`.flocksort-rules.json`); see or forget them under **Advanced**, or with `flocksort-cli rules`.
-- **Watch mode** (optional, while the app is open): **Watch this folder** moves *new* files that match a rule automatically, once they've been unchanged for a minute. Files that were there when watching started are never touched, nothing is deleted or overwritten, and each batch can be undone like any apply. `flocksort-cli watch <folder>` does the same from a terminal.
+- **Watch mode** (optional, while the app is open): **Watch this folder** moves *new* files (created after watching started; files moved around by you, apply or undo are never treated as new) that match a rule automatically, once they've been unchanged for a minute. Files that were there when watching started are never touched, nothing is deleted or overwritten, and each batch can be undone like any apply. `flocksort-cli watch <folder>` does the same from a terminal.
 - **Remembers kept files** per folder: files you chose to keep are pre-set to Keep on the next scan.
 - **Delete duplicates**: files already in the destination can be marked **Delete** too, e.g. after spotting a duplicate in the comparison row.
 - Running total at the bottom ("11 files will be moved into 4 folders · 1 file will be deleted") and a confirmation dialog with a before/after folder tree (files in and out per folder, folders to be created marked **new**) and, separately in red, every file to delete.
@@ -191,12 +191,13 @@ cargo test
    <details>
    <summary><b>Advanced settings</b></summary>
 
-   A group joins an existing folder when that folder holds at least *X%* of the group (default 50) and the group is at least *Y%* of that folder (default 33); new folders of at least *N* files (default 15) spanning several years get year subfolders; **Read text from scans and photos (OCR, slow)** runs `tesseract` on images and on PDFs with no text layer (first 2 pages), in every language installed; results are cached, so only new files are slow next time. **Group by meaning too** asks before downloading the model (about 240 MB, once, into the app's data folder); after that it runs offline. It adds an *Understand meaning* step to Analyze (fast after the first scan, thanks to the cache). **Ignore** takes comma-separated name patterns (`*` and `?`, case-insensitive) matched against file and folder names. **Reset** restores the defaults.
+   A group joins an existing folder when that folder holds at least *X%* of the group (default 50) and the group is at least *Y%* of that folder (default 33); new folders of at least *N* files (default 15) spanning several years get year subfolders; **Read text from scans and photos (OCR, slow)** runs `tesseract` on images and on PDFs with no text layer (first 2 pages), in every language installed; results are cached, so only new files are slow next time. **Group by meaning too** asks before downloading the model (once, into the app's data folder, shown under the option; a progress bar shows the download); after that it runs offline. Pick the **Standard model** (240 MB, fast) or the **Large model** (1.1 GB, more accurate, slower); each is downloaded separately the first time it's used. It adds an *Understand meaning* step to Analyze (fast after the first scan, thanks to the cache). **Ignore** takes comma-separated name patterns (`*` and `?`, case-insensitive) matched against file and folder names. **Reset** restores the defaults.
 
    </details>
 
 3. **Analyze**: the folder is scanned in three stages: count files, read names & contents, group similar files. On large folders a progress bar shows the current stage and percentage; **Cancel** stops the scan without changing anything.
-4. **Review the proposals.** Each card is one group and shows:
+4. **Folders are kept whole at first.** Every subfolder of the chosen folder is proposed as one unit, judged by all files anywhere inside it, so a tidy folder moves as a whole instead of being split up, and loose files similar to a folder are proposed to join it. Click a folder in the **kept whole** list (or **Look inside** on a folder tile) to have its own contents proposed one by one; its subfolders then become units in turn. **Look inside all** works file by file everywhere. Folders can be moved or kept, not deleted. The command-line tool always works file by file.
+5. **Review the proposals.** Each card is one group and shows:
    - its name (the most typical words in the group, e.g. *Invoice Enel*), and a switch to include or skip the whole group
    - the kind of proposal (colour-coded):
      - 🟩 **Move to existing folder**: most of the group already lives in one folder, so the stragglers join it.
@@ -207,13 +208,14 @@ cargo test
    - a tile per file showing where it comes from and where it goes, with a **Move / Keep / Delete** choice (**Set all** changes the whole group)
    - for "join existing folder": the files already there, for comparison, each with **Keep / Delete**.
 
+   **Grid / List** (toolbar for all groups, or per card) switches between tiles and one row per file with a small preview, the name, where it is and where it goes.
    Previews are off by default: switch on **Previews** in the toolbar (all groups) or on a card (that group only). Photos show an image, documents a text snippet.
    Click an image tile to open the full-size viewer: browse with ← / →, and choose Move / Keep / Delete from there too.
    Files you leave on **Keep** (or in a skipped group) when you apply are remembered for that folder: the next Analyze shows them again but already set to Keep, and groups where every file was kept start skipped, at the bottom. Set a file back to Move to forget it.
    To fix a grouping, drag a file onto another card, or pick a group (or **New group**) in the file's **Group…** menu; **Merge into…** on a card joins two groups. A group left empty disappears, and edits last until the next Analyze.
    The filter chips (*All / Join existing folder / New folder / Sort by type*) only change what you see; **Include all shown / Skip all shown** act on the visible cards.
-5. **Review & apply…**: the bottom bar shows how many files will be moved and deleted. The confirmation shows the affected folders as a tree, with +N files in, −N out, and **new** on folders that will be created, plus, in red, every file going to the Trash. Everything included is applied, whatever the current filter.
-6. **Undo last apply**: puts every moved file back where it was and removes folders the app created, if they are now empty. Repeat it to undo earlier applies. **Cancel** stops it; the files not yet restored stay in the log for the next Undo. Deleted files are not restored by Undo: restore them from your system Trash.
+6. **Review & apply…**: the bottom bar shows how many files will be moved and deleted. The confirmation shows the affected folders as a tree, with +N files in, −N out, and **new** on folders that will be created, plus, in red, every file going to the Trash. Everything included is applied, whatever the current filter.
+7. **Undo last apply**: puts every moved file back where it was and removes folders the app created, if they are now empty. Repeat it to undo earlier applies. **Cancel** stops it; the files not yet restored stay in the log for the next Undo. Deleted files are not restored by Undo: restore them from your system Trash.
 
 ## Command line
 
@@ -228,7 +230,7 @@ target/release/flocksort-cli apply ~/Downloads --ignore '*.tmp' --sim 0.6
 target/release/flocksort-cli undo ~/Downloads                 # repeat to go further back
 ```
 
-`flocksort-cli download-model` fetches the meaning model into the same folder the app uses. `flocksort-cli rules <folder>` lists the folder's rules (`--forget <n>` deletes one); `plan` and `apply` follow them. Options: `--sim`, `--no-loose`, `--ocr`, `--semantic`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C is safe: the files moved so far can be undone.
+`flocksort-cli download-model [--large]` fetches the standard (or large) meaning model into the same folder the app uses; add `--large` next to `--semantic` to group with the large one. `flocksort-cli rules <folder>` lists the folder's rules (`--forget <n>` deletes one); `plan` and `apply` follow them. Options: `--sim`, `--no-loose`, `--ocr`, `--semantic`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C is safe: the files moved so far can be undone.
 
 <details>
 <summary><b>What gets scanned</b></summary>
@@ -256,9 +258,10 @@ target/release/flocksort-cli undo ~/Downloads                 # repeat to go fur
 1. **Scan**: walk the folder and collect for each file its type family (from the extension), its year, its name tokens and its content tokens.
    - Name tokens: split on `_ - . space`, camelCase and letter/digit boundaries; numbers and noise words (`copy`, `final`, `img`, `dsc`, …) are dropped. `Invoice_Enel_2024_03-final.pdf` gives `invoice enel`.
 2. **Vectorise**: separate TF-IDF vectors for names and contents. Similarity is the cosine similarity, averaged across name and content when both are available.
-   - With **Group by meaning**, each file also gets a 384-number embedding from `paraphrase-multilingual-MiniLM-L12-v2` (quantized, via `fastembed`/ONNX Runtime); a pair's similarity is the higher of the word score and the rescaled meaning score.
+   - With **Group by meaning**, each file also gets an embedding from `paraphrase-multilingual-MiniLM-L12-v2` (standard: 384 numbers, quantized) or `multilingual-e5-base` (large: 768 numbers), via `fastembed`/ONNX Runtime; cached embeddings are dropped when the model changes; a pair's similarity is the higher of the word score and the rescaled meaning score.
 3. **Cluster**: average-linkage hierarchical clustering (`kodama`) within each type family, cut at the chosen similarity.
-4. **Propose**: pick each cluster's "home" folder, or create a new folder, as described above.
+   Before clustering, files inside folders the user hasn't opened are merged into one unit per folder (names, words and meaning of everything inside; most common type family).
+4. **Propose**: pick each cluster's "home" folder, or create a new folder, as described above. A cluster holding one whole folder and loose files sends the files into that folder.
 
 All logic lives in `src-tauri/src/organizer.rs`, which has no Tauri dependency.
 

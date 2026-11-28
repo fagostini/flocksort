@@ -54,6 +54,10 @@ let showPreviews = localStorage.getItem("previews") === "1"; // off by default
 // ponytail: localStorage, so it's lost if the folder is renamed or the app's data is cleared.
 const keptKey = () => `kept:${root}`;
 const loadKept = () => new Set(JSON.parse(localStorage.getItem(keptKey()) || "[]"));
+// Folders the user chose to look inside (their contents are proposed one by one); "*" = all.
+const openKey = () => `open:${root}`;
+const loadOpen = () => JSON.parse(localStorage.getItem(openKey()) || "[]");
+const saveOpen = (list) => localStorage.setItem(openKey(), JSON.stringify(list));
 
 // ---------- helpers ----------
 const join = (...p) => p.filter(Boolean).join("/");
@@ -61,6 +65,9 @@ const base = (p) => p.split("/").pop();
 const parent = (p) => p.split("/").slice(0, -1).join("/");
 const ext = (p) => { const n = base(p), i = n.lastIndexOf("."); return i > 0 ? n.slice(i + 1).toLowerCase() : ""; };
 const isImg = (p) => IMG.has(ext(p));
+const isPdf = (p) => ext(p) === "pdf";
+// Opens in the viewer: images, and PDFs when pdftoppm can render their first page.
+const viewable = (p) => isImg(p) || (isPdf(p) && tools.pdf);
 // Photos that may carry a small EXIF thumbnail (fast for big folders; the only preview for HEIC/RAW).
 const EXIF_IMG = new Set(["jpg", "jpeg", "tif", "tiff", "heic", "heif", "dng", "cr2", "nef", "arw", "orf", "rw2", "pef", "srw"]);
 // Documents the backend can read text from (shown as a snippet).
@@ -152,9 +159,10 @@ function previewSwitch(id, label) {
 // ---------- progress ----------
 const STAGE = {
   counting: "Counting files", reading: "Reading files", understanding: "Understanding meaning", grouping: "Grouping similar files",
-  trashing: "Moving files to Trash", moving: "Moving files", restoring: "Restoring files",
+  trashing: "Moving files to Trash", moving: "Moving files", restoring: "Restoring files", downloading: "Downloading the meaning model",
 };
-const FIRST = { analyze: "counting", apply: "moving", undo: "restoring" };
+const UNIT = { downloading: " MB" };
+const FIRST = { analyze: "counting", apply: "moving", undo: "restoring", download: "downloading" };
 const ORDER = ["counting", "reading", "understanding", "grouping"];
 let busyTimer;
 
@@ -170,6 +178,7 @@ function busy(job) {
   $("stages").hidden = job !== "analyze";
   document.querySelector('[data-stage="understanding"]').hidden = !analyzeOpts().semantic;
   $("cancel").disabled = false;
+  $("cancel").hidden = job === "download"; // fastembed's download can't be interrupted
   $("cancel").textContent = "Cancel";
   setProgress({ stage: FIRST[job], done: 0, total: 0 });
   busyTimer = setTimeout(() => ($("busy").hidden = false), 400);
@@ -181,7 +190,7 @@ function setProgress({ stage, done, total }) {
   if (total) {
     bar.max = total;
     bar.value = done;
-    $("busy-label").textContent = `${STAGE[stage]}: ${n(done)} of ${n(total)}`;
+    $("busy-label").textContent = `${STAGE[stage]}: ${n(done)} of ${n(total)}${UNIT[stage] || ""}`;
     $("busy-pct").textContent = `${Math.floor((done * 100) / total)}%`;
   } else {
     bar.removeAttribute("value"); // indeterminate while the total is unknown
@@ -209,8 +218,10 @@ $("sim").oninput = () => ($("simval").value = `${Math.round($("sim").value * 100
 const ADV = ["home-share", "folder-share", "year-split", "ignore"];
 const ADV_DEFAULT = Object.fromEntries(ADV.map((id) => [id, $(id).defaultValue]));
 const saveAdv = () => localStorage.setItem("advanced", JSON.stringify({
-  ...Object.fromEntries(ADV.map((id) => [id, $(id).value])), ocr: $("ocr").checked, semantic: $("semantic").checked }));
+  ...Object.fromEntries(ADV.map((id) => [id, $(id).value])), ocr: $("ocr").checked, semantic: wantMeaning, model: $("model-pick").value }));
 const savedAdv = JSON.parse(localStorage.getItem("advanced") || "{}");
+// What the user asked for; the box is only ticked while the chosen model is downloaded.
+let wantMeaning = !!savedAdv.semantic;
 for (const id of ADV) {
   if (id in savedAdv) $(id).value = savedAdv[id];
   $(id).onchange = saveAdv;
@@ -219,40 +230,58 @@ $("ocr").checked = !!savedAdv.ocr;
 $("ocr").onchange = saveAdv;
 $("adv-reset").onclick = () => {
   for (const id of ADV) $(id).value = ADV_DEFAULT[id];
-  $("ocr").checked = $("semantic").checked = false;
-  $("model-row").hidden = true;
-  saveAdv();
+  $("ocr").checked = wantMeaning = false;
+  $("model-pick").value = "small";
+  $("model-pick").onchange(); // also saves
 };
 // Optional pieces: OCR needs tesseract; PDF page previews need pdftoppm; meaning needs the model.
-let tools = { ocr: null, pdf: false, model: false };
+let tools = { ocr: null, pdf: false, models: {} };
+$("model-pick").value = savedAdv.model === "large" ? "large" : "small";
+const modelReady = () => !!tools.models[$("model-pick").value];
+const showModelDir = (dir) => {
+  $("model-where").hidden = !dir;
+  $("model-where").textContent = dir ? `Model saved in ${dir}` : "";
+};
 // Semantic grouping: ticking the box only asks; the model downloads on an explicit click.
+$("model-pick").onchange = () => {
+  showModelDir(tools.models[$("model-pick").value]);
+  $("model-size").textContent = $("model-pick").selectedOptions[0].textContent.replace(/ model \(([^,)]+).*/, " meaning model (about $1)");
+  $("semantic").checked = wantMeaning && modelReady();
+  $("model-row").hidden = !(wantMeaning && !modelReady());
+  saveAdv();
+};
 $("semantic").onchange = () => {
-  $("model-row").hidden = !($("semantic").checked && !tools.model);
+  wantMeaning = $("semantic").checked;
+  $("model-row").hidden = !(wantMeaning && !modelReady());
   if (!$("model-row").hidden) $("semantic").checked = false; // stays off until the model is here
   saveAdv();
 };
-$("model-no").onclick = () => { $("model-row").hidden = true; };
+$("model-no").onclick = () => { wantMeaning = false; $("model-row").hidden = true; saveAdv(); };
 $("model-get").onclick = async () => {
-  for (const b of [$("model-get"), $("model-no"), $("analyze")]) b.disabled = true;
-  setStatus("Downloading the meaning model (about 240 MB), this can take a few minutes…");
+  const id = $("model-pick").value; // the picker is locked meanwhile, but keep the id anyway
+  const lock = (on) => [$("model-get"), $("model-no"), $("model-pick"), $("semantic")].forEach((b) => (b.disabled = on));
+  lock(true);
+  setStatus("");
+  busy("download");
   try {
-    await invoke("download_model");
-    tools.model = true;
-    $("semantic").checked = true;
-    $("model-row").hidden = true;
-    saveAdv();
-    setStatus("Meaning model ready. Analyze now also groups files by meaning, fully offline.");
+    const dir = await invoke("download_model", { model: id });
+    tools.models[id] = dir;
+    wantMeaning = true;
+    $("model-pick").value = id;
+    $("model-pick").onchange(); // ticks the box, hides the row, shows the folder, saves
+    setStatus(`Meaning model ready, saved in ${dir}. Analyze now also groups files by meaning, fully offline.`);
   } catch (e) {
     setStatus(`Model download failed: ${e}`, true);
   } finally {
-    $("model-get").disabled = $("model-no").disabled = false;
-    $("analyze").disabled = !root;
+    lock(false);
+    busy(null);
+    refreshUndo();
   }
 };
 invoke("tools").then((t) => {
   tools = t;
   $("app-version").textContent = t.version;
-  $("semantic").checked = !!savedAdv.semantic && t.model;
+  $("model-pick").onchange();
   if (t.ocr) $("ocr-label").textContent += ` · ${t.ocr.replaceAll("+", ", ")}`;
   else {
     $("ocr").checked = false;
@@ -273,7 +302,9 @@ const analyzeOpts = () => ({
   yearSplitMin: Math.round(advNum("year-split")),
   ignore: $("ignore").value.split(",").map((s) => s.trim()).filter(Boolean),
   ocr: $("ocr").checked && !$("ocr").disabled,
-  semantic: $("semantic").checked && tools.model,
+  semantic: $("semantic").checked && modelReady(),
+  model: $("model-pick").value,
+  open: loadOpen(),
 });
 
 $("pick").onclick = async () => {
@@ -308,7 +339,9 @@ $("watch").onchange = () => {
   setStatus($("watch").checked ? "Watching: new files matching your rules will be moved here automatically." : "Stopped watching.");
 };
 listen("auto-moved", ({ payload }) => {
-  report(`Watch moved ${plural(payload.moved, "new file")} by your rules. Undo puts ${payload.moved === 1 ? "it" : "them"} back.`, payload.errors);
+  // proposals on screen may list files that just moved: drop them (Analyze again for fresh ones)
+  if (payload.moved && groups.length) clearResults();
+  report(`Watch moved ${plural(payload.moved, "new file")} by your rules. Undo puts ${payload.moved === 1 ? "it" : "them"} back.${groups.length ? "" : " Analyze again for up-to-date proposals."}`, payload.errors);
   refreshUndo();
 });
 
@@ -327,7 +360,29 @@ async function refreshRules() {
   }));
 }
 
+// Folders proposed as a whole, each with "Look inside"; opened folders can be closed again.
+function renderFolders(closed, open) {
+  const lookInside = (list) => { saveOpen(list); $("analyze").click(); };
+  const all = open.includes("*");
+  const opened = all
+    ? [el("button", { className: "chip", textContent: "All folders ×", title: "Go back to proposing top-level folders as a whole", onclick: () => lookInside([]) })]
+    : open.map((d) => el("button", { className: "chip", textContent: `${d} ×`, title: `Stop looking inside ${d}`,
+        onclick: () => lookInside(open.filter((o) => o !== d && !o.startsWith(`${d}/`))) }));
+  const names = Object.keys(closed);
+  const items = names.map((d) => el("button", { className: "chip", title: `Propose what's inside ${d} one by one`, onclick: () => lookInside([...open, d]) },
+    icon("folder"), d, el("span", { className: "chip-n", textContent: closed[d] })));
+  const parts = [];
+  if (names.length) parts.push(el("details", { open: names.length <= 12 },
+    el("summary", { className: "small" }, `${plural(names.length, "folder")} kept whole, judged by everything inside. Click one to look inside it.`),
+    el("div", { className: "chips" }, ...items,
+      el("button", { className: "small-btn", textContent: "Look inside all", onclick: () => lookInside(["*"]) }))));
+  if (opened.length) parts.push(el("div", { className: "chips small" }, el("span", { className: "muted", textContent: "Looking inside:" }), ...opened));
+  $("folders").replaceChildren(...parts);
+  $("folders").hidden = !parts.length;
+}
+
 function clearResults(message) {
+  $("folders").hidden = true;
   groups = [];
   cards = [];
   filter = "";
@@ -341,7 +396,9 @@ $("analyze").onclick = async () => {
   setStatus("");
   busy("analyze");
   try {
-    const res = await invoke("analyze", { root, opts: analyzeOpts() });
+    const opts = analyzeOpts();
+    const res = await invoke("analyze", { root, opts });
+    const closed = await invoke("folders", { root, ignore: opts.ignore, open: opts.open }).catch(() => ({}));
     const kept = loadKept();
     groups = res.map((g) => {
       const files = g.files.map((f) => ({ ...f, action: kept.has(f.src) ? "keep" : "move" }));
@@ -360,7 +417,8 @@ $("analyze").onclick = async () => {
     if (groups.length) render();
     else clearResults(el("div", { className: "empty" }, el("div", { className: "empty-icon" }, icon("sparkle")),
       el("p", {}, el("strong", { textContent: "Nothing to reorganise here." })),
-      el("p", { className: "muted", textContent: "Try a looser grouping setting." })));
+      el("p", { className: "muted", textContent: "Try a looser grouping setting, or look inside a folder." })));
+    renderFolders(closed, opts.open);
     const n = groups.reduce((t, g) => t + g.files.filter((f) => kept.has(f.src)).length, 0);
     if (n) setStatus(`${plural(n, "file")} you kept last time ${n === 1 ? "is" : "are"} set to Keep.`);
   } catch (e) {
@@ -386,6 +444,10 @@ function moveFiles(from, srcs, to) {
   if (!moving.length || from === to) return;
   from.files = from.files.filter((f) => !srcs.includes(f.src));
   to.files.push(...moving.map((f) => ({ ...f, sub: "", action: "move" })));
+  for (const f of moving) if (from.dirs?.[f.src]) {
+    to.dirs = { ...to.dirs, [f.src]: from.dirs[f.src] };
+    to.rule_words = []; // rules match file names, never whole folders
+  }
   to.on = true;
   to.collapsed = false;
   if (!from.files.length) groups.splice(groups.indexOf(from), 1);
@@ -419,6 +481,7 @@ function render() {
   cards = [];
   $("groups").replaceChildren(...groups.map(renderCard));
   syncGlobalPreview();
+  syncGlobalView();
   $("summary").hidden = false;
   $("actionbar").hidden = false;
   updateTotals();
@@ -447,12 +510,29 @@ function syncGlobalPreview() {
   const on = all.length ? all.every((c) => c.g.preview) : showPreviews;
   $("previews").setAttribute("aria-checked", String(on));
 }
-$("previews").onclick = () => {
-  showPreviews = $("previews").getAttribute("aria-checked") !== "true";
-  localStorage.setItem("previews", showPreviews ? "1" : "0");
-  cards.forEach((c) => c.setPreview(showPreviews));
+const MANY_PREVIEWS = 500; // ponytail: fixed guess, tune if real folders say otherwise
+function setAllPreviews(on) {
+  showPreviews = on;
+  localStorage.setItem("previews", on ? "1" : "0");
+  cards.forEach((c) => c.setPreview(on));
   syncGlobalPreview();
+}
+$("previews").onclick = () => {
+  const on = $("previews").getAttribute("aria-checked") !== "true";
+  const n = on ? groups.flatMap((g) => [...g.files, ...g.already]).filter((x) => hasPreview(x.src)).length : 0;
+  if (n <= MANY_PREVIEWS) return setAllPreviews(on);
+  $("many-previews-text").textContent = `This will show previews for ${plural(n, "file")}.`;
+  $("many-previews").returnValue = "";
+  $("many-previews").showModal();
 };
+// Global Grid/List switch: sets every card; cards can then switch on their own.
+const globalView = segmented([["grid", "Grid"], ["list", "List"]],
+  () => (cards.length ? cards.every((c) => c.g.list) : localStorage.getItem("view") === "list") ? "list" : "grid",
+  (v) => { localStorage.setItem("view", v); cards.forEach((c) => c.setList(v === "list")); syncGlobalView(); }, "Layout for all groups");
+$("view-all").replaceWith(globalView);
+function syncGlobalView() { globalView.sync(false); }
+syncGlobalView();
+$("many-previews").onclose = () => { if ($("many-previews").returnValue === "ok") setAllPreviews(true); };
 
 function renderCard(g) {
   const k = KIND[g.kind];
@@ -524,11 +604,23 @@ function renderCard(g) {
       el("div", { className: "target-row" }, el("span", { className: "target-box" }, icon("folder", "folder-icon"), target), browse, tag)));
 
   // per-card tools: preview switch + set all
-  const hasPreviews = [...g.files, ...g.already].some((x) => hasPreview(x.src));
+  const hasPreviews = [...g.files, ...g.already].some((x) => !g.dirs?.[x.src] && hasPreview(x.src));
   const cardPrev = hasPreviews ? previewSwitch(null, `Previews for ${g.label}`) : null;
-  const setAll = (a) => { g.files.forEach((f) => (f.action = a)); sync(); };
+  // folders can't be deleted here (see tile), so "Delete" leaves them as they are
+  const setAll = (a) => { g.files.forEach((f) => { if (a !== "trash" || !g.dirs?.[f.src]) f.action = a; }); sync(); };
+  // Grid or list layout; the last choice becomes the default for cards rendered later.
+  const setList = (on) => { g.list = on; card.classList.toggle("list", on); view.sync(false); };
+  const view = segmented([["grid", "Grid"], ["list", "List"]], () => (g.list ? "list" : "grid"), (v) => {
+    localStorage.setItem("view", v);
+    setList(v === "list");
+    syncGlobalView();
+  }, `Layout for ${g.label}`);
+  g.list ??= localStorage.getItem("view") === "list";
+  card.classList.toggle("list", g.list);
+  view.sync(false);
   const tools = el("div", { className: "card-tools" },
-    hasPreviews ? el("label", { className: "tool" }, cardPrev, el("span", { className: "with-icon" }, icon("image"), "Previews")) : el("span"),
+    el("div", { className: "tool" }, view,
+      hasPreviews ? el("label", { className: "tool" }, cardPrev, el("span", { className: "with-icon" }, icon("image"), "Previews")) : null),
     groups.length > 1 ? groupPicker(g, "Merge into…", [], (v) => moveFiles(g, g.files.map((f) => f.src), groups[Number(v)])) : null,
     el("div", { className: "tool" }, el("span", { className: "muted small", textContent: "Set all files to" }),
       el("div", { className: "btn-group", attrs: { role: "group", "aria-label": `Set all files in ${g.label}` } },
@@ -536,8 +628,8 @@ function renderCard(g) {
 
   // image viewer list: files to move first, then those already in the destination
   const viewItems = [
-    ...g.files.filter((f) => isImg(f.src)).map((item) => ({ item, ref: false })),
-    ...g.already.filter((r) => isImg(r.src)).map((item) => ({ item, ref: true })),
+    ...g.files.filter((f) => viewable(f.src)).map((item) => ({ item, ref: false })),
+    ...g.already.filter((r) => viewable(r.src)).map((item) => ({ item, ref: true })),
   ];
   const openAt = (src) => openViewer(g, viewItems, viewItems.findIndex((v) => v.item.src === src), sync);
 
@@ -592,7 +684,7 @@ function renderCard(g) {
     sync();
   };
   if (cardPrev) cardPrev.onclick = () => { setPreview(!g.preview); syncGlobalPreview(); };
-  cards.push({ g, setPreview, hasPreviews, sync });
+  cards.push({ g, setPreview, hasPreviews, sync, setList });
   setPreview(g.preview);
   sync();
   return card;
@@ -601,21 +693,27 @@ function renderCard(g) {
 /// One file. `ref` = already in the destination (Keep/Delete only), otherwise Move/Keep/Delete.
 function tile(g, item, ref, openAt, cardSync) {
   const name = base(item.src);
-  const img = isImg(item.src);
+  const inside = g.dirs?.[item.src]; // whole folder: number of files in it
+  const img = !inside && viewable(item.src);
   const thumb = img
     ? el("button", { className: "thumb", type: "button", title: "Open preview", attrs: { "aria-label": `Preview ${name}` } })
     : el("div", { className: "thumb" });
   if (img) thumb.onclick = () => openAt(item.src);
 
   const dest = el("span", { className: "tile-dest small" });
-  const seg = segmented(ref ? REF_ACTIONS : FILE_ACTIONS, () => item.action, (a) => { item.action = a; cardSync(); }, `What to do with ${name}`);
+  // ponytail: folders can't be deleted from here (Move/Keep only); delete their files after looking inside
+  const opts = (ref ? REF_ACTIONS : FILE_ACTIONS).filter(([a]) => !inside || a !== "trash");
+  const seg = segmented(opts, () => item.action, (a) => { item.action = a; cardSync(); }, `What to do with ${name}`);
 
   const meta = el("div", { className: "tile-meta" }, el("span", { className: "tile-name", textContent: name, title: item.src }));
   if (!ref) meta.append(el("span", { className: "tile-from small muted", textContent: `from ${where(parent(item.src))}` }));
   meta.append(dest);
+  if (inside) meta.append(el("button", { type: "button", className: "small-btn look-inside", textContent: `Look inside (${plural(inside, "file")})`,
+    title: "Propose this folder's contents one by one instead of the whole folder",
+    onclick: () => { saveOpen([...loadOpen().filter((o) => o !== "*"), item.src]); $("analyze").click(); } }));
   if (!ref) meta.append(groupPicker(g, "Group…", [["new", "New group"]],
     (v) => (v === "new" ? splitOff(g, [item.src]) : moveFiles(g, [item.src], groups[Number(v)]))));
-  const node = el("div", { className: `tile ${ref ? "ref" : ""}` }, thumb, meta, seg);
+  const node = el("div", { className: `tile ${ref ? "ref" : ""}` }, thumb, meta, opts.length > 1 ? seg : null);
   if (!ref) {
     node.draggable = true;
     node.title = "Drag onto another group to move it there";
@@ -626,7 +724,7 @@ function tile(g, item, ref, openAt, cardSync) {
   return {
     node,
     ref,
-    fill: () => thumb.replaceChildren(thumbContent(item.src, g.preview)),
+    fill: () => thumb.replaceChildren(inside ? el("span", { className: "ext folder-badge" }, icon("folder"), String(inside)) : thumbContent(item.src, g.preview)),
     sync() {
       node.dataset.action = g.on ? item.action : "keep";
       seg.sync(!g.on);
@@ -668,11 +766,14 @@ function selected() {
   };
 }
 
+// "item" once whole folders are among the proposals: a folder counts as one.
+const itemWord = () => (groups.some((g) => Object.keys(g.dirs || {}).length) ? "item" : "file");
+
 function updateTotals() {
   const { moves, trash } = selected();
   const dirs = new Set(moves.map((m) => m.dir)).size;
   const parts = [];
-  if (moves.length) parts.push(el("span", {}, el("strong", { textContent: plural(moves.length, "file") }), ` will be moved into ${plural(dirs, "folder")}`));
+  if (moves.length) parts.push(el("span", {}, el("strong", { textContent: plural(moves.length, itemWord()) }), ` will be moved into ${plural(dirs, "folder")}`));
   if (trash.length) parts.push(el("span", { className: "danger" }, el("strong", { textContent: plural(trash.length, "file") }), " will be deleted (to Trash)"));
   $("totals").replaceChildren(...(parts.length ? parts.flatMap((p, i) => (i ? [" · ", p] : [p])) : [el("span", { className: "muted", textContent: "Nothing selected" })]));
   $("apply").disabled = !moves.length && !trash.length;
@@ -702,8 +803,8 @@ async function changeTree(moves, trash) {
 
 $("apply").onclick = async () => {
   const { moves, trash } = selected();
-  $("confirm-title").textContent = trash.length ? (moves.length ? "Move and delete these files?" : "Delete these files?") : "Move these files?";
-  $("confirm-text").textContent = moves.length ? `${plural(moves.length, "file")} will be moved. Folders after the change (+ in, \u2212 out):` : "";
+  $("confirm-title").textContent = trash.length ? (moves.length ? `Move and delete these ${itemWord()}s?` : "Delete these files?") : `Move these ${itemWord()}s?`;
+  $("confirm-text").textContent = moves.length ? `${plural(moves.length, itemWord())} will be moved. Folders after the change (+ in, \u2212 out):` : "";
   $("confirm-list").hidden = !moves.length;
   $("confirm-list").replaceChildren(...(moves.length ? await changeTree(moves, trash) : []));
   $("confirm-trash").hidden = !trash.length;
@@ -732,8 +833,9 @@ $("confirm").onclose = async () => {
         .catch((e) => setStatus(`Could not save the rule: ${e}`, true));
       refreshRules();
     }
+    const word = itemWord(); // before clearResults empties the groups
     clearResults();
-    const done = [r.moved && `moved ${plural(r.moved, "file")}`, r.trashed && `sent ${plural(r.trashed, "file")} to the Trash`].filter(Boolean).join(" and ") || "nothing changed";
+    const done = [r.moved && `moved ${plural(r.moved, word)}`, r.trashed && `sent ${plural(r.trashed, "file")} to the Trash`].filter(Boolean).join(" and ") || "nothing changed";
     const tail = [
       r.moved ? "Undo puts moved files back" : null,
       r.trashed ? "deleted files can be restored from your system Trash" : null,
@@ -789,8 +891,18 @@ function openViewer(g, items, i, sync) {
 function showViewer() {
   const { item, ref } = V.items[V.i];
   const name = base(item.src);
-  $("v-img").src = assetUrl(item.src);
-  $("v-img").alt = name;
+  const vimg = $("v-img");
+  if (vimg.src.startsWith("blob:")) URL.revokeObjectURL(vimg.src);
+  vimg.alt = name;
+  if (!isPdf(item.src)) vimg.src = assetUrl(item.src);
+  else {
+    // PDF: first page, rendered large (the tile thumbnail is only 320px).
+    vimg.removeAttribute("src");
+    const want = item.src;
+    invoke("thumb", { root, rel: want, size: 1800 }).then((buf) => {
+      if (V?.items[V.i]?.item.src === want && buf?.byteLength) vimg.src = URL.createObjectURL(new Blob([buf], { type: "image/png" }));
+    }, () => {});
+  }
   $("v-name").textContent = name;
   $("v-pos").textContent = `${V.i + 1} / ${V.items.length} · ${V.g.label}`;
   $("v-path").textContent = ref
