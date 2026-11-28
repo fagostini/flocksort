@@ -1,18 +1,47 @@
-# Flocksort: offline file re-organiser
+<div align="center">
+
+<img src="src-tauri/icons/icon.png" alt="Flocksort icon" width="128" height="128">
+
+# Flocksort
+
+**Offline file re-organiser: tidy large, messy folders by grouping files that belong together.**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg?logo=rust)](https://rustup.rs)
+[![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB.svg?logo=tauri&logoColor=white)](https://tauri.app)
+![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)
+![Offline](https://img.shields.io/badge/network-offline-success.svg)
+
+[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Usage](#usage) · [Command line](#command-line) · [How it works](#how-it-works) · [Limitations](#limitations)
+
+</div>
+
+---
 
 A desktop app that helps tidy up large, messy folders. It scans a folder, groups files that belong together (by **type**, **name** and **content**) and proposes where to move them, either into a folder where similar files already live or into a new folder named after the group.
 
-- **Fully offline**: no cloud and no AI service. The only network access is the optional one-time download of the meaning model, and only when you click **Download model**.
-- **Deletes only when you ask**: deleting is an explicit per-file choice, and deleted files go to the system Trash, so they can be recovered.
-- **You stay in control**: nothing changes until you review and confirm, and every move can be undone.
+- 🔌 **Fully offline**: no cloud and no AI service. The only network access is the optional one-time download of the meaning model, and only when you click **Download model**.
+- 🗑️ **Deletes only when you ask**: deleting is an explicit per-file choice, and deleted files go to the system Trash, so they can be recovered.
+- 🧭 **You stay in control**: nothing changes until you review and confirm, and every move can be undone.
 
 Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/JS with no npm or build step.
+
+## Quick start
+
+```bash
+git clone https://github.com/fagostini/flocksort.git
+cd flocksort/src-tauri
+cargo run --release
+```
+
+Needs Rust 1.85+ and the [platform prerequisites](#requirements). The first time, try it on a *copy* of a messy folder.
 
 ---
 
 ## Features
 
-**Grouping**
+### 🧩 Grouping
+
 - Groups files by **type family**: documents, spreadsheets, presentations, images, audio, video, archives, code. Different types are never mixed.
 - Matches files by **name similarity**: names are split into words, and numbers, dates and noise words (`copy`, `final`, `v2`, `IMG`, `DSC`, …) are ignored, so `Invoice_Enel_2024_01.pdf` and `invoice-enel-march final.pdf` match.
 - Matches files by **content similarity**: reads text from PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB, EML, TXT, MD, CSV, TEX and RTF.
@@ -22,14 +51,16 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - **Advanced settings** (remembered): when a folder counts as a group's existing home, when year subfolders start, and name patterns to ignore (`*.tmp`, `Backup*`).
 - **Automatic group names** from the most typical words in each group (e.g. *Invoice Enel*, *Holiday Rome*).
 
-**Proposals**
+### 📂 Proposals
+
 - **Move to existing folder:** stragglers join the folder where most similar files already are.
 - **Create new folder:** scattered files, or files mixed into a cluttered folder like `Downloads`, get their own folder.
 - **Year subfolders** for large groups spanning several years (EXIF capture date for photos).
 - **Sort loose files by type:** files at the top level with nothing similar go to `Documents/`, `Images/`, … (optional).
 - Every proposal explains **why** it was made and shows a **similarity score**.
 
-**Review & control**
+### 👀 Review & control
+
 - One colour-coded card per group that reads as a sentence: **Move** *N files from X* **→ Into** *folder Y*.
 - **Previews on demand**: off by default (fast, and nothing is loaded until you ask). Turn them on for all groups with the global **Previews** switch (remembered between sessions) or per group with the card's **Previews** switch. Photos use the small thumbnail embedded by the camera when there is one (fast in big photo folders, and the only preview for HEIC and RAW files); PDFs show their first page (with `pdftoppm` installed) and other documents the first lines of their text. Previews load only as tiles scroll into view. A full-size viewer (←/→ to browse) is available any time by clicking an image tile.
 - **Side-by-side comparison**: for "join existing folder" proposals, the files already in that folder are shown under the files to move.
@@ -43,7 +74,8 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - **Delete duplicates**: files already in the destination can be marked **Delete** too, e.g. after spotting a duplicate in the comparison row.
 - Running total at the bottom ("11 files will be moved into 4 folders · 1 file will be deleted") and a confirmation dialog with a before/after folder tree (files in and out per folder, folders to be created marked **new**) and, separately in red, every file to delete.
 
-**Safety**
+### 🛡️ Safety
+
 - **Nothing is deleted unless you choose Delete** for that file, and deleted files go to the **system Trash / Recycle Bin**, not removed permanently.
 - **Undo** for every apply's moves, repeatable to go back several steps, and retryable if partially blocked. Deleted files are restored from the system Trash.
 - No overwrites: name clashes get a ` (1)` suffix.
@@ -51,7 +83,8 @@ Built with Rust + [Tauri 2](https://tauri.app). The frontend is plain HTML/CSS/J
 - Hidden files, symlinks and dev folders (`node_modules`, `target`, …) are left alone.
 - Corrupt or encrypted files are skipped gracefully; the scan never aborts.
 
-**Other**
+### ✨ Other
+
 - 100% offline and local; no account or network needed.
 - Light and dark theme follow the system; keyboard navigable.
 - **Progress bar with stages** (Count files → Read names & contents → Group similar files) showing "1,240 of 8,500 · 14%". It appears only for jobs longer than 0.4 seconds.
@@ -128,13 +161,22 @@ cargo test
 
 ## Usage
 
-> **Tip:** the first time, try it on a *copy* of a messy folder.
+> [!TIP]
+> The first time, try it on a *copy* of a messy folder.
 
 1. **Choose folder…**: pick the folder to tidy (e.g. `Downloads`, `Documents`).
 2. **Adjust the settings** (optional):
    - **Similarity** (0.2–0.9, default 0.5): lower values make bigger, looser groups; higher values make smaller, stricter groups.
    - **Sort loose top-level files into type folders**: files directly in the chosen folder that are similar to nothing else go to `Documents/`, `Images/`, `Spreadsheets/`, …
-   - **Advanced**: a group joins an existing folder when that folder holds at least *X%* of the group (default 50) and the group is at least *Y%* of that folder (default 33); new folders of at least *N* files (default 15) spanning several years get year subfolders; **Read text from scans and photos (OCR, slow)** runs `tesseract` on images and on PDFs with no text layer (first 2 pages), in every language installed; results are cached, so only new files are slow next time. **Group by meaning too** asks before downloading the model (about 240 MB, once, into the app's data folder); after that it runs offline. It adds an *Understand meaning* step to Analyze (fast after the first scan, thanks to the cache). **Ignore** takes comma-separated name patterns (`*` and `?`, case-insensitive) matched against file and folder names. **Reset** restores the defaults.
+   - **Advanced**: see below.
+
+   <details>
+   <summary><b>Advanced settings</b></summary>
+
+   A group joins an existing folder when that folder holds at least *X%* of the group (default 50) and the group is at least *Y%* of that folder (default 33); new folders of at least *N* files (default 15) spanning several years get year subfolders; **Read text from scans and photos (OCR, slow)** runs `tesseract` on images and on PDFs with no text layer (first 2 pages), in every language installed; results are cached, so only new files are slow next time. **Group by meaning too** asks before downloading the model (about 240 MB, once, into the app's data folder); after that it runs offline. It adds an *Understand meaning* step to Analyze (fast after the first scan, thanks to the cache). **Ignore** takes comma-separated name patterns (`*` and `?`, case-insensitive) matched against file and folder names. **Reset** restores the defaults.
+
+   </details>
+
 3. **Analyze**: the folder is scanned in three stages: count files, read names & contents, group similar files. On large folders a progress bar shows the current stage and percentage; **Cancel** stops the scan without changing anything.
 4. **Review the proposals.** Each card is one group and shows:
    - its name (the most typical words in the group, e.g. *Invoice Enel*), and a switch to include or skip the whole group
@@ -155,7 +197,7 @@ cargo test
 5. **Review & apply…**: the bottom bar shows how many files will be moved and deleted. The confirmation shows the affected folders as a tree, with +N files in, −N out, and **new** on folders that will be created, plus, in red, every file going to the Trash. Everything included is applied, whatever the current filter.
 6. **Undo last apply**: puts every moved file back where it was and removes folders the app created, if they are now empty. Repeat it to undo earlier applies. **Cancel** stops it; the files not yet restored stay in the log for the next Undo. Deleted files are not restored by Undo: restore them from your system Trash.
 
-### Command line
+## Command line
 
 `flocksort-cli` uses the same engine without a window. It never deletes, and `apply` writes the same undo log as the app.
 
@@ -170,13 +212,17 @@ target/release/flocksort-cli undo ~/Downloads                 # repeat to go fur
 
 `flocksort-cli download-model` fetches the meaning model into the same folder the app uses. `flocksort-cli rules <folder>` lists the folder's rules (`--forget <n>` deletes one); `plan` and `apply` follow them. Options: `--sim`, `--no-loose`, `--ocr`, `--semantic`, `--home-share`, `--folder-share`, `--year-split`, `--ignore <glob>` (repeatable), `--json`. Run it without arguments for help. `apply` moves every proposed file; files you marked Keep in the app are not remembered here. Interrupting `apply` with Ctrl-C is safe: the files moved so far can be undone.
 
-### What gets scanned
+<details>
+<summary><b>What gets scanned</b></summary>
 
 - Everything under the chosen folder, recursively.
 - **Skipped:** hidden files and folders (names starting with `.`), `node_modules`, `target`, `__pycache__`, symlinks, and files whose names are not valid UTF-8.
 - **Content is read from:** PDF (up to 30 MB, 10 s each), DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB, EML (subject + body text), TXT, MD, CSV, TEX and RTF. Other files are grouped by name and type only.
 
-### Safety details
+</details>
+
+<details>
+<summary><b>Safety details</b></summary>
 
 - If a file with the same name already exists at the destination, the moved file is renamed (`report (1).pdf`); nothing is overwritten.
 - Target folders that try to leave the chosen folder (`../`, absolute paths, or a folder outside it picked with Browse…) are rejected.
@@ -184,6 +230,8 @@ target/release/flocksort-cli undo ~/Downloads                 # repeat to go fur
 - Moves across filesystems fall back to copy, then size check, then removing the original.
 - Each apply writes an undo log `.flocksort-undo-<timestamp>.json` in the chosen folder, one line per change, written right after each move, so even a crash or forced quit mid-apply can be undone. If the log can't be written, the apply stops before moving anything else. If an undo partially fails (e.g. a file was moved again meanwhile) or is cancelled, the remaining entries stay in the log so you can retry.
 - Analyze keeps a cache `.flocksort-cache.json` in the chosen folder with the text read from each file (keyed by name, size and modified time, so it still applies after files are moved). Re-scans only read new or changed files. Delete the file to force a full re-read; in read-only folders nothing is cached.
+
+</details>
 
 ## How it works
 
@@ -211,6 +259,9 @@ ui/
 
 ## Limitations
 
+<details>
+<summary>Known limitations (click to expand)</summary>
+
 - **Meaning grouping is opt-in.** Without it, files are similar only if they share words, so "bill" and "invoice", or files in different languages, won't match. With it, the model sees each file's name and first 200 content words (no images, no layout), and a group linked only by meaning may get a generic name like *Documents*. The model's similarity scale is calibrated once for all file types.
 - **OCR is optional and slow.** Without `tesseract`, scans and photos of documents are grouped by name only. With it, each image or scanned PDF takes about a second (first 2 pages only, 30 s limit per file), and every photo in the folder is OCR'd once, so leave it off for big photo folders.
 - **Deleted files can't be undone in the app.** "Undo last apply" only reverses moves. Trashed files must be restored from the system Trash, which on Linux may not work for files on some removable or network drives.
@@ -224,6 +275,8 @@ ui/
 - **Undo only covers moves made by the app.** If files are changed by other programs between apply and undo, those entries are reported and kept for retry.
 - Proposals are recomputed on each Analyze (file text comes from the cache; grouping reruns). Your edits to targets and groups are not saved, only which files you kept.
 
+</details>
+
 ## Possible next steps
 
 - **Smarter folder names**, optionally via a local LLM (e.g. Ollama), still fully offline.
@@ -235,4 +288,4 @@ ui/
 
 ## License
 
-[MIT](LICENSE)
+Released under the [MIT License](LICENSE).
