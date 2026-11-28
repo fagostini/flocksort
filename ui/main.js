@@ -251,6 +251,7 @@ $("model-get").onclick = async () => {
 };
 invoke("tools").then((t) => {
   tools = t;
+  $("app-version").textContent = t.version;
   $("semantic").checked = !!savedAdv.semantic && t.model;
   if (t.ocr) $("ocr-label").textContent += ` · ${t.ocr.replaceAll("+", ", ")}`;
   else {

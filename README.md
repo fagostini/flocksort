@@ -124,6 +124,22 @@ The Tauri CLI is only needed to build installers (`cargo install tauri-cli --ver
 
 ## Installation
 
+### Linux packages
+
+Download the package for your distribution from the [latest release](https://github.com/fagostini/flocksort/releases/latest). Each one installs the app (with a menu entry) and the `flocksort-cli` command.
+
+| Distribution | Package | Install |
+|---|---|---|
+| Debian, Ubuntu, Linux Mint, Pop!_OS | `.deb` | `sudo apt install ./Flocksort_<version>_amd64.deb` |
+| Fedora, RHEL, openSUSE | `.rpm` | `sudo dnf install ./Flocksort-<version>-1.x86_64.rpm` (openSUSE: `sudo zypper install`) |
+| Arch, Manjaro and any other | `.AppImage` | `chmod +x Flocksort_<version>_amd64.AppImage && ./Flocksort_<version>_amd64.AppImage` |
+
+For OCR and PDF page previews, also install `tesseract` and `poppler-utils` (optional, see [Requirements](#requirements)). The packages are built on Ubuntu 24.04 for x86-64, so they need a distribution of the same age or newer.
+
+The window header shows the version and the commit it was built from, e.g. *Flocksort 0.1.0 (414d974)*; please include it when reporting a bug.
+
+### From source
+
 ```bash
 git clone https://github.com/fagostini/flocksort.git
 cd flocksort/src-tauri
@@ -132,14 +148,16 @@ cargo build --release
 
 The binary is written to `src-tauri/target/release/flocksort`. Copy it anywhere on your `PATH`, or run it from there.
 
-### Installers
+### Building installers
 
 ```bash
 cd src-tauri
 cargo tauri build
 ```
 
-Bundles for the current platform are written to `src-tauri/target/release/bundle/` (`.deb`, `.rpm`, `.AppImage` on Linux; `.app`, `.dmg` on macOS; `.msi`, `.exe` on Windows). Installers must be built on the platform they target.
+Bundles for the current platform are written to `src-tauri/target/release/bundle/` (`.deb`, `.rpm`, `.AppImage` on Linux; `.app`, `.dmg` on macOS; `.msi`, `.exe` on Windows). Installers must be built on the platform they target. To build only some Linux formats, pass e.g. `--bundles deb,rpm,appimage`.
+
+To publish a release: bump `version` in `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, commit, build, then `gh release create v<version> src-tauri/target/release/bundle/{deb/*.deb,rpm/*.rpm,appimage/*.AppImage}`.
 
 If you change the icon, regenerate all sizes from a 1024×1024 PNG with `cargo tauri icon path/to/icon.png`.
 

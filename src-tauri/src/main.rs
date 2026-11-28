@@ -172,7 +172,8 @@ async fn thumb(root: String, rel: String) -> tauri::ipc::Response {
 #[tauri::command]
 fn tools(app: AppHandle) -> serde_json::Value {
     let model = model_dir(&app).is_ok_and(|d| organizer::model_ready(&d));
-    serde_json::json!({ "ocr": organizer::ocr_langs(), "pdf": organizer::has_pdftoppm(), "model": model })
+    serde_json::json!({ "ocr": organizer::ocr_langs(), "pdf": organizer::has_pdftoppm(), "model": model,
+        "version": concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_COMMIT"), ")") })
 }
 
 /// The embedding model lives in the app's data folder (shared with flocksort-cli).
