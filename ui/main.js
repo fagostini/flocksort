@@ -404,6 +404,7 @@ $("analyze").onclick = async () => {
       return {
         ...g,
         on: !allKept,
+        wasKept: allKept, // skipped last time: listed apart, below the real proposals
         preview: showPreviews,
         collapsed: true, // one line per group: expand the ones worth a closer look
         files,
@@ -488,7 +489,9 @@ $("setup-edit").onclick = () => setCompact(false);
 function render() {
   renderChips();
   cards = [];
-  $("groups").replaceChildren(...groups.map(renderCard));
+  const fresh = groups.filter((g) => !g.wasKept), old = groups.filter((g) => g.wasKept);
+  $("groups").replaceChildren(...fresh.map(renderCard), ...(old.length ? [el("details", { className: "skipped-groups" },
+    el("summary", {}, `${plural(old.length, "group")} you skipped last time`), ...old.map(renderCard))] : []));
   syncGlobalPreview();
   syncGlobalView();
   $("summary").hidden = false;
@@ -650,7 +653,14 @@ function renderCard(g) {
         el("div", { className: "tiles compact" }, ...refTiles.map((t) => t.node)))
     : null;
 
-  const body = el("div", { className: "card-body" }, el("div", { className: "tiles" }, ...moveTiles.map((t) => t.node)), already);
+  // files already set to Keep (usually remembered from last time) fold away, so the ones moving stand out
+  const kept = moveTiles.filter((t) => t.item.action === "keep"), active = moveTiles.filter((t) => t.item.action !== "keep");
+  const keptBox = kept.length
+    ? el("details", { className: "kept", open: !active.length },
+        el("summary", { className: "small muted" }, `${plural(kept.length, "file")} kept where ${kept.length === 1 ? "it is" : "they are"}`),
+        el("div", { className: "tiles" }, ...kept.map((t) => t.node)))
+    : null;
+  const body = el("div", { className: "card-body" }, active.length ? el("div", { className: "tiles" }, ...active.map((t) => t.node)) : null, keptBox, already);
   card.append(header, body);
 
   function sync() {
@@ -663,7 +673,8 @@ function renderCard(g) {
     fold.setAttribute("aria-label", `${g.collapsed ? "Expand" : "Collapse"} ${g.label}`);
     sw.setAttribute("aria-checked", String(g.on));
     swLabel.textContent = g.on ? "Included" : "Skipped";
-    moveCount.textContent = n === g.files.length ? plural(n, "file") : `${n} of ${plural(g.files.length, "file")}`;
+    const w = Object.keys(g.dirs || {}).length ? "item" : "file"; // whole folders count as one item
+    moveCount.textContent = n === g.files.length ? plural(n, w) : `${n} of ${plural(g.files.length, w)}`;
     trashNote.textContent = g.on && del ? ` · delete ${del}` : "";
     tiles.forEach((t) => t.sync());
     updateTotals();
@@ -717,6 +728,7 @@ function tile(g, item, ref, openAt, cardSync, oneSource) {
 
   return {
     node,
+    item,
     ref,
     fill: () => thumb.replaceChildren(inside ? el("span", { className: "ext folder-badge" }, icon("folder"), String(inside)) : thumbContent(item.src, g.preview)),
     sync() {

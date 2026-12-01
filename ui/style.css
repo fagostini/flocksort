@@ -298,14 +298,21 @@ button.thumb:hover img { transform: scale(1.04); }
 .already { margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--line-strong); }
 .already h4 { font-weight: 500; }
 
-/* quiet tiles: per-file controls only on hover/focus, or once the file isn't simply moving */
-.tile:not(:hover):not(:focus-within)[data-action=move] > .seg { visibility: hidden; }
+/* quiet tiles: per-file controls only on hover/focus; dimmed / red tiles already say Keep / Delete */
+.tile:not(.ref):not(:hover):not(:focus-within) > .seg { visibility: hidden; }
 .tile:not(:hover):not(:focus-within) select.regroup { display: none; }
 .tile-dest:empty { display: none; }
 /* grid: controls float over the thumbnail, so hidden ones leave no empty band */
 .card:not(.list) .tile:not(.ref) { position: relative; }
 .card:not(.list) .tile:not(.ref) > .seg { position: absolute; left: 8px; right: 8px; top: 8px; margin: 0; box-shadow: var(--shadow); }
 .card:not(.list) .tile:not(.ref) select.regroup { position: absolute; left: 8px; right: 8px; top: 44px; width: auto; margin: 0; }
+
+/* folded sections: kept files inside a card, skipped groups below the list */
+.kept { margin-top: 10px; }
+.kept > summary, .skipped-groups > summary { cursor: pointer; width: fit-content; }
+.kept > .tiles { margin-top: 8px; }
+.skipped-groups { margin: 20px 0 12px; }
+.skipped-groups > summary { color: var(--muted); font-size: 13px; }
 
 /* "Folders after the change" panel */
 .outcome { margin: 4px 0 8px; }
