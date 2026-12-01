@@ -92,6 +92,12 @@ input[type=range] { accent-color: var(--accent); width: 170px; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
 .setup { display: grid; grid-template-columns: minmax(240px, 1fr) auto auto auto; gap: 16px 36px; align-items: end; padding: 18px 22px; }
 .advanced { grid-column: 1 / -1; }
+/* compact setup, once results are on screen: "📁 demo · 50% grouping · … [Settings] [Analyze again]" */
+.setup:not(.compact) .setup-sum, .setup:not(.compact) #setup-edit { display: none; }
+.setup.compact { display: flex; align-items: center; gap: 16px; padding: 10px 16px; }
+.setup.compact > .field:not(.folder-field), .setup.compact .advanced, .setup.compact .field-label, .setup.compact #root { display: none; }
+.setup.compact .setup-sum { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setup.compact #analyze { padding: 7px 16px; font-size: 13.5px; }
 .advanced summary { cursor: pointer; width: fit-content; }
 .adv-row { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: center; margin-top: 12px; }
 .adv { display: flex; gap: 8px; align-items: center; white-space: nowrap; }

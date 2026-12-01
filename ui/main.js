@@ -313,6 +313,7 @@ $("pick").onclick = async () => {
   $("root").title = p;
   busy(null);
   clearResults();
+  setCompact(false);
   refreshUndo();
 };
 
@@ -411,6 +412,7 @@ $("analyze").onclick = async () => {
     });
     // kept groups last, so new proposals come first
     groups.sort((a, b) => a.on === b.on ? 0 : a.on ? -1 : 1);
+    setCompact(true);
     if (groups.length) render();
     else clearResults(el("div", { className: "empty" }, el("div", { className: "empty-icon" }, icon("sparkle")),
       el("p", {}, el("strong", { textContent: "Nothing to reorganise here." })),
@@ -473,6 +475,16 @@ function groupPicker(g, label, extra, onPick) {
 }
 
 // ---------- review ----------
+// Setup panel folds to one line while reviewing results; Settings or a new folder unfolds it.
+function setCompact(on) {
+  document.querySelector(".setup").classList.toggle("compact", on);
+  $("analyze").textContent = on ? "Analyze again" : "Analyze";
+  const o = analyzeOpts();
+  $("setup-sum").textContent = [`${Math.round(o.minSim * 100)}% grouping`, o.singletons ? "loose files into type folders" : null,
+    o.semantic ? "by meaning" : null, o.ocr ? "OCR" : null].filter(Boolean).join(" · ");
+}
+$("setup-edit").onclick = () => setCompact(false);
+
 function render() {
   renderChips();
   cards = [];
