@@ -26,6 +26,13 @@ const NAME_STOP: &[&str] = &[
     "of", "di", "del", "della", "la", "il", "le", "img", "dsc", "dscn", "pxl", "file", "doc",
     "untitled", "senza", "titolo", "rev",
 ];
+/// Extra words left out of group labels only (not of matching: saved rules match name words,
+/// so changing NAME_STOP would silently break them). They made labels like "Fb Files At" or "Hole With".
+const LABEL_STOP: &[&str] = &[
+    "with", "from", "into", "your", "our", "this", "that", "per", "con", "una", "dei", "delle", "gli",
+    "files", "download", "downloads", "scan", "scansione", "document", "documento", "version", "versione",
+    "och", "med", "som", "till", "för", "den", "det", // Swedish
+];
 const CONTENT_STOP: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "you", "your", "our", "not",
     "have", "has", "will", "can", "all", "but", "any", "per", "con", "che", "non", "una", "dei",
@@ -1151,11 +1158,16 @@ impl Model {
             }
             let mut terms: Vec<_> = w.into_iter().collect();
             terms.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            terms.iter().take(3).map(|(id, _)| title(&vocab[*id as usize])).collect::<Vec<_>>().join(" ")
+            label_words(terms.iter().map(|&(id, x)| (vocab[id as usize].as_str(), x)))
         };
         let l = top(&self.name, &self.name_vocab);
         if l.is_empty() { top(&self.content, &self.content_vocab) } else { l }
     }
+}
+
+/// Up to 3 words from terms sorted by weight, skipping 2-letter bits and LABEL_STOP words.
+fn label_words<'a>(terms: impl Iterator<Item = (&'a str, f32)>) -> String {
+    terms.filter(|(t, _)| t.chars().count() >= 3 && !LABEL_STOP.contains(t)).take(3).map(|(t, _)| title(t)).collect::<Vec<_>>().join(" ")
 }
 
 fn title(s: &str) -> String {
@@ -1778,6 +1790,14 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn label_words_skip_noise() {
+        // filler and 2-letter bits dropped, at most 3 words
+        assert_eq!(label_words([("fb", 9.0), ("files", 8.0), ("at", 7.0), ("invoice", 6.0)].into_iter()), "Invoice");
+        assert_eq!(label_words([("och", 6.0), ("lego", 5.0), ("build", 4.0), ("instructions", 3.0), ("box", 1.0)].into_iter()), "Lego Build Instructions");
+        assert_eq!(label_words([("at", 1.0)].into_iter()), ""); // empty: caller falls back
     }
 
     #[test]
