@@ -22,6 +22,7 @@ const ICONS = {
   right: '<path d="m9 6 6 6-6 6"/>',
   close: '<path d="M6 6l12 12M18 6 6 18"/>',
   sparkle: '<path d="M12 3.5 13.9 9l5.6 2-5.6 2L12 18.5 10.1 13l-5.6-2 5.6-2Z"/>',
+  more: '<circle cx="5.5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="18.5" cy="12" r="1.2"/>',
 };
 function icon(name, cls = "") {
   const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -34,12 +35,11 @@ function icon(name, cls = "") {
 document.querySelectorAll("[data-icon]").forEach((e) => e.replaceChildren(icon(e.dataset.icon)));
 
 const KIND = {
-  rule: { name: "Matches your rule", tag: "your rule" },
-  existing: { name: "Join existing folder", tag: "existing folder" },
-  new: { name: "New folder", tag: "new folder" },
-  type: { name: "Sort by type", tag: "type folder" },
+  rule: { name: "Matches your rule" },
+  existing: { name: "Join existing folder" },
+  new: { name: "New folder" },
+  type: { name: "Sort by type" },
 };
-const COLLAPSE_ABOVE = 12; // many groups: start collapsed so the list is scannable
 const FILE_ACTIONS = [["move", "Move"], ["keep", "Keep"], ["trash", "Delete"]];
 const REF_ACTIONS = [["keep", "Keep"], ["trash", "Delete"]];
 
@@ -150,10 +150,6 @@ function segmented(options, get, set, label) {
     b.disabled = disabled;
   });
   return wrap;
-}
-
-function previewSwitch(id, label) {
-  return el("button", { id, type: "button", className: "switch", attrs: { role: "switch", "aria-label": label } }, el("span", { className: "knob" }));
 }
 
 // ---------- progress ----------
@@ -372,7 +368,7 @@ function renderFolders(closed, open) {
   const items = names.map((d) => el("button", { className: "chip", title: `Propose what's inside ${d} one by one`, onclick: () => lookInside([...open, d]) },
     icon("folder"), d, el("span", { className: "chip-n", textContent: closed[d] })));
   const parts = [];
-  if (names.length) parts.push(el("details", { open: names.length <= 12 },
+  if (names.length) parts.push(el("details", {},
     el("summary", { className: "small" }, `${plural(names.length, "folder")} kept whole, judged by everything inside. Click one to look inside it.`),
     el("div", { className: "chips" }, ...items,
       el("button", { className: "small-btn", textContent: "Look inside all", onclick: () => lookInside(["*"]) }))));
@@ -387,6 +383,7 @@ function clearResults(message) {
   cards = [];
   filter = "";
   $("summary").hidden = true;
+  $("outcome").hidden = true;
   $("actionbar").hidden = true;
   $("groups").replaceChildren(...(message ? [message] : []));
 }
@@ -407,7 +404,7 @@ $("analyze").onclick = async () => {
         ...g,
         on: !allKept,
         preview: showPreviews,
-        collapsed: allKept || res.length > COLLAPSE_ABOVE,
+        collapsed: true, // one line per group: expand the ones worth a closer look
         files,
         already: g.already.map((src) => ({ src, action: "keep" })),
       };
@@ -483,9 +480,15 @@ function render() {
   syncGlobalPreview();
   syncGlobalView();
   $("summary").hidden = false;
+  $("outcome").hidden = false;
   $("actionbar").hidden = false;
   updateTotals();
 }
+
+// ⋯ menus close on any click outside them
+document.addEventListener("click", (e) => document.querySelectorAll("details.menu[open]").forEach((m) => {
+  if (!m.contains(e.target)) m.open = false;
+}));
 
 function renderChips() {
   const count = (k) => groups.filter((g) => !k || g.kind === k).length;
@@ -504,12 +507,8 @@ function applyFilter() {
   document.querySelectorAll(".card").forEach((c) => (c.hidden = filter !== "" && c.dataset.kind !== filter));
 }
 
-// Global preview switch: sets every card; card switches can then override individually.
-function syncGlobalPreview() {
-  const all = cards.filter((c) => c.hasPreviews);
-  const on = all.length ? all.every((c) => c.g.preview) : showPreviews;
-  $("previews").setAttribute("aria-checked", String(on));
-}
+// Previews and Grid/List are global only: one place to set them, not one per card.
+function syncGlobalPreview() { $("previews").setAttribute("aria-checked", String(showPreviews)); }
 const MANY_PREVIEWS = 500; // ponytail: fixed guess, tune if real folders say otherwise
 function setAllPreviews(on) {
   showPreviews = on;
@@ -525,9 +524,8 @@ $("previews").onclick = () => {
   $("many-previews").returnValue = "";
   $("many-previews").showModal();
 };
-// Global Grid/List switch: sets every card; cards can then switch on their own.
 const globalView = segmented([["grid", "Grid"], ["list", "List"]],
-  () => (cards.length ? cards.every((c) => c.g.list) : localStorage.getItem("view") === "list") ? "list" : "grid",
+  () => (localStorage.getItem("view") === "list" ? "list" : "grid"),
   (v) => { localStorage.setItem("view", v); cards.forEach((c) => c.setList(v === "list")); syncGlobalView(); }, "Layout for all groups");
 $("view-all").replaceWith(globalView);
 function syncGlobalView() { globalView.sync(false); }
@@ -552,40 +550,33 @@ function renderCard(g) {
     if (dragged) moveFiles(dragged.from, [dragged.src], g);
   };
 
-  // header: collapse chevron + what + summary when collapsed + include switch
+  // Header = the plan, one line: "Song  3 of 3 files from top folder → [Song] [📁]  ⋯  Included".
+  // Kind is told by icon + colour; the longer explanation lives in tooltips.
   const sw = el("button", { className: "switch", type: "button", attrs: { role: "switch", "aria-label": `Include group ${g.label}` } },
     el("span", { className: "knob" }));
   const swLabel = el("span", { className: "switch-label small" });
   const fold = el("button", { type: "button", className: "ghost icon-btn fold" }, icon("chevron"));
-  const metaLine = el("p", { className: "meta small muted" }, k.name, " · ", g.family);
-  if (g.score) {
-    const pct = Math.round(g.score * 100);
-    metaLine.append(" · ", el("span", { className: "meter", title: `Average similarity ${pct}%`, attrs: { "aria-hidden": "true" } },
-      el("span", { style: `width:${pct}%` })), ` ${pct}% similar`);
-  }
-  const mini = el("p", { className: "mini small" });
-  const header = el("header", {}, fold,
-    el("span", { className: "kind-icon" }, icon(g.kind)),
-    el("div", { className: "title" }, el("h3", { textContent: g.label }), metaLine, mini),
-    el("label", { className: "include" }, swLabel, sw));
-  fold.onclick = () => { g.collapsed = !g.collapsed; sync(); };
+  const pct = Math.round((g.score || 0) * 100);
+  const kindIcon = el("span", { className: "kind-icon", title: `${k.name} · ${g.family}${pct ? ` · ${pct}% similar` : ""}` }, icon(g.kind));
 
-  // plan sentence: Move N files from X → into Y [Browse…]
   const moveCount = el("strong");
   const trashNote = el("span", { className: "trash-note" });
   const sources = [...new Set(g.files.map((f) => parent(f.src)))];
   const from = sources.length === 1 ? where(sources[0]) : `${sources.length} folders`;
   const target = el("input", { type: "text", className: "target", value: g.target, spellcheck: false, placeholder: "top folder",
     attrs: { "aria-label": `Destination folder for ${g.label}` } });
-  const tag = el("span", { className: "tag", textContent: k.tag });
+  const fit = () => (target.size = Math.max(8, target.value.length + 1)); // input as wide as its text
+  fit();
   const onTarget = () => {
+    fit();
     g.target = target.value.trim();
-    tag.textContent = "edited";
+    target.classList.add("edited");
     tiles.forEach((t) => t.sync());
     updateTotals();
   };
   target.oninput = onTarget;
-  const browse = el("button", { type: "button", className: "browse with-icon", title: "Pick the destination folder" }, icon("folder"), "Browse…");
+  const browse = el("button", { type: "button", className: "ghost icon-btn", title: "Pick the destination folder",
+    attrs: { "aria-label": `Pick the destination folder for ${g.label}` } }, icon("folder"));
   browse.onclick = async () => {
     try {
       const rel = await invoke("pick_target", { root, current: g.target });
@@ -596,35 +587,38 @@ function renderCard(g) {
       setStatus(String(e), true);
     }
   };
-  const plan = el("div", { className: "plan" },
-    el("div", { className: "plan-step" }, el("span", { className: "plan-label", textContent: "Move" }),
-      el("div", {}, moveCount, el("span", { className: "muted", textContent: ` from ${from}` }), trashNote)),
-    icon("arrow", "plan-arrow"),
-    el("div", { className: "plan-step grow" }, el("span", { className: "plan-label", textContent: "Into" }),
-      el("div", { className: "target-row" }, el("span", { className: "target-box" }, icon("folder", "folder-icon"), target), browse, tag)));
+  const line = el("p", { className: "plan-line small" },
+    el("span", {}, moveCount, el("span", { className: "muted", textContent: ` from ${from}` }), trashNote),
+    el("span", { className: "plan-to muted", textContent: "→" }),
+    el("span", { className: "target-box" }, target, browse));
 
-  // per-card tools: preview switch + set all
-  const hasPreviews = [...g.files, ...g.already].some((x) => !g.dirs?.[x.src] && hasPreview(x.src));
-  const cardPrev = hasPreviews ? previewSwitch(null, `Previews for ${g.label}`) : null;
+  // Rarely used card actions live in one ⋯ menu.
   // folders can't be deleted here (see tile), so "Delete" leaves them as they are
   const setAll = (a) => { g.files.forEach((f) => { if (a !== "trash" || !g.dirs?.[f.src]) f.action = a; }); sync(); };
-  // Grid or list layout; the last choice becomes the default for cards rendered later.
-  const setList = (on) => { g.list = on; card.classList.toggle("list", on); view.sync(false); };
-  const view = segmented([["grid", "Grid"], ["list", "List"]], () => (g.list ? "list" : "grid"), (v) => {
-    localStorage.setItem("view", v);
-    setList(v === "list");
-    syncGlobalView();
-  }, `Layout for ${g.label}`);
-  g.list ??= localStorage.getItem("view") === "list";
-  card.classList.toggle("list", g.list);
-  view.sync(false);
-  const tools = el("div", { className: "card-tools" },
-    el("div", { className: "tool" }, view,
-      hasPreviews ? el("label", { className: "tool" }, cardPrev, el("span", { className: "with-icon" }, icon("image"), "Previews")) : null),
-    groups.length > 1 ? groupPicker(g, "Merge into…", [], (v) => moveFiles(g, g.files.map((f) => f.src), groups[Number(v)])) : null,
-    el("div", { className: "tool" }, el("span", { className: "muted small", textContent: "Set all files to" }),
-      el("div", { className: "btn-group", attrs: { role: "group", "aria-label": `Set all files in ${g.label}` } },
-        ...FILE_ACTIONS.map(([a, t]) => { const b = el("button", { type: "button", className: `small-btn set-${a}`, textContent: t }); b.onclick = () => setAll(a); return b; }))));
+  let remember = null;
+  if (g.kind !== "rule" && g.rule_words.length) { // offered when the files share name words (what the rule will match)
+    const box = el("input", { type: "checkbox", checked: !!g.remember });
+    box.onchange = () => { g.remember = box.checked; };
+    remember = el("label", { className: "remember small" }, box,
+      el("span", { textContent: `Remember: always propose ${g.family.toLowerCase()} named like “${g.rule_words.join(" ")}” here` }));
+  }
+  const menu = el("details", { className: "menu" },
+    el("summary", { className: "ghost icon-btn", title: "More actions", attrs: { "aria-label": `More actions for ${g.label}` } }, icon("more")),
+    el("div", { className: "menu-pop" },
+      el("div", { className: "tool" }, el("span", { className: "muted small", textContent: "Set all files to" }),
+        el("div", { className: "btn-group", attrs: { role: "group", "aria-label": `Set all files in ${g.label}` } },
+          ...FILE_ACTIONS.map(([a, t]) => { const b = el("button", { type: "button", className: `small-btn set-${a}`, textContent: t }); b.onclick = () => setAll(a); return b; }))),
+      groups.length > 1 ? groupPicker(g, "Merge into…", [], (v) => moveFiles(g, g.files.map((f) => f.src), groups[Number(v)])) : null,
+      remember));
+
+  const header = el("header", {}, fold, kindIcon,
+    el("div", { className: "title" }, el("h3", { textContent: g.label, title: g.reason }), line),
+    menu, el("label", { className: "include" }, swLabel, sw));
+  fold.onclick = () => { g.collapsed = !g.collapsed; sync(); };
+
+  const hasPreviews = [...g.files, ...g.already].some((x) => !g.dirs?.[x.src] && hasPreview(x.src));
+  const setList = (on) => { g.list = on; card.classList.toggle("list", on); };
+  setList(localStorage.getItem("view") === "list");
 
   // image viewer list: files to move first, then those already in the destination
   const viewItems = [
@@ -633,25 +627,18 @@ function renderCard(g) {
   ];
   const openAt = (src) => openViewer(g, viewItems, viewItems.findIndex((v) => v.item.src === src), sync);
 
-  const tiles = [...g.files.map((f) => tile(g, f, false, openAt, sync)), ...g.already.map((r) => tile(g, r, true, openAt, sync))];
+  // tiles only say what differs from the header: their own source folder, a non-Move action
+  const oneSource = sources.length === 1 ? sources[0] : null;
+  const tiles = [...g.files.map((f) => tile(g, f, false, openAt, sync, oneSource)), ...g.already.map((r) => tile(g, r, true, openAt, sync))];
   const moveTiles = tiles.filter((t) => !t.ref);
   const refTiles = tiles.filter((t) => t.ref);
   const already = refTiles.length
     ? el("section", { className: "already" },
-        el("h4", { className: "small muted", textContent: `Already in ${where(g.target)}: for comparison (you can delete duplicates here)` }),
+        el("h4", { className: "small muted", textContent: `Already in ${where(g.target)}`, title: "For comparison: you can delete duplicates here" }),
         el("div", { className: "tiles compact" }, ...refTiles.map((t) => t.node)))
     : null;
 
-  // Offer "remember" when the files share name words (that's what the rule will match).
-  let remember = null;
-  if (g.kind !== "rule" && g.rule_words.length) {
-    const box = el("input", { type: "checkbox", checked: !!g.remember });
-    box.onchange = () => { g.remember = box.checked; };
-    remember = el("label", { className: "remember small" }, box,
-      el("span", { textContent: `Remember: from now on, propose ${g.family.toLowerCase()} named like “${g.rule_words.join(" ")}” for this folder` }));
-  }
-  const body = el("div", { className: "card-body" }, ...[el("p", { className: "reason", textContent: g.reason }), plan, remember, tools,
-    el("div", { className: "tiles" }, ...moveTiles.map((t) => t.node)), already].filter(Boolean));
+  const body = el("div", { className: "card-body" }, el("div", { className: "tiles" }, ...moveTiles.map((t) => t.node)), already);
   card.append(header, body);
 
   function sync() {
@@ -664,17 +651,13 @@ function renderCard(g) {
     fold.setAttribute("aria-label", `${g.collapsed ? "Expand" : "Collapse"} ${g.label}`);
     sw.setAttribute("aria-checked", String(g.on));
     swLabel.textContent = g.on ? "Included" : "Skipped";
-    moveCount.textContent = g.on ? `${n} of ${plural(g.files.length, "file")}` : "nothing (group skipped)";
+    moveCount.textContent = n === g.files.length ? plural(n, "file") : `${n} of ${plural(g.files.length, "file")}`;
     trashNote.textContent = g.on && del ? ` · delete ${del}` : "";
-    mini.textContent = !g.collapsed ? "" : g.on
-      ? `${plural(n, "file")} → ${where(g.target)}${del ? ` · ${del} to delete` : ""}`
-      : "Skipped";
     tiles.forEach((t) => t.sync());
     updateTotals();
   }
   function setPreview(on) {
     g.preview = on;
-    cardPrev?.setAttribute("aria-checked", String(on));
     tiles.forEach((t) => t.fill());
   }
   sw.onclick = () => {
@@ -683,7 +666,6 @@ function renderCard(g) {
     if (g.on && g.files.every((f) => f.action === "keep")) g.files.forEach((f) => (f.action = "move"));
     sync();
   };
-  if (cardPrev) cardPrev.onclick = () => { setPreview(!g.preview); syncGlobalPreview(); };
   cards.push({ g, setPreview, hasPreviews, sync, setList });
   setPreview(g.preview);
   sync();
@@ -691,7 +673,7 @@ function renderCard(g) {
 }
 
 /// One file. `ref` = already in the destination (Keep/Delete only), otherwise Move/Keep/Delete.
-function tile(g, item, ref, openAt, cardSync) {
+function tile(g, item, ref, openAt, cardSync, oneSource) {
   const name = base(item.src);
   const inside = g.dirs?.[item.src]; // whole folder: number of files in it
   const img = !inside && viewable(item.src);
@@ -706,7 +688,7 @@ function tile(g, item, ref, openAt, cardSync) {
   const seg = segmented(opts, () => item.action, (a) => { item.action = a; cardSync(); }, `What to do with ${name}`);
 
   const meta = el("div", { className: "tile-meta" }, el("span", { className: "tile-name", textContent: name, title: item.src }));
-  if (!ref) meta.append(el("span", { className: "tile-from small muted", textContent: `from ${where(parent(item.src))}` }));
+  if (!ref && oneSource == null) meta.append(el("span", { className: "tile-from small muted", textContent: `from ${where(parent(item.src))}` }));
   meta.append(dest);
   if (inside) meta.append(el("button", { type: "button", className: "small-btn look-inside", textContent: `Look inside (${plural(inside, "file")})`,
     title: "Propose this folder's contents one by one instead of the whole folder",
@@ -728,9 +710,10 @@ function tile(g, item, ref, openAt, cardSync) {
     sync() {
       node.dataset.action = g.on ? item.action : "keep";
       seg.sync(!g.on);
+      // empty when it just follows the group: the header already says where
       dest.textContent = {
-        move: `→ ${where(join(g.target, item.sub))}`,
-        keep: ref ? "already here" : "stays where it is",
+        move: item.sub ? `→ ${where(join(g.target, item.sub))}` : "",
+        keep: ref ? "" : "Stays where it is",
         trash: "→ Trash",
       }[item.action];
     },
@@ -777,7 +760,23 @@ function updateTotals() {
   if (trash.length) parts.push(el("span", { className: "danger" }, el("strong", { textContent: plural(trash.length, "file") }), " will be deleted (to Trash)"));
   $("totals").replaceChildren(...(parts.length ? parts.flatMap((p, i) => (i ? [" · ", p] : [p])) : [el("span", { className: "muted", textContent: "Nothing selected" })]));
   $("apply").disabled = !moves.length && !trash.length;
+  refreshOutcome();
 }
+
+// "Folders after the change" panel: same tree as the confirm dialog, built only while open.
+// Debounced: one render fires many card syncs, and the tree asks the backend which folders are new.
+let outcomeTimer, outcomeRun = 0;
+function refreshOutcome() {
+  clearTimeout(outcomeTimer);
+  if (!$("outcome").open) return;
+  outcomeTimer = setTimeout(async () => {
+    const run = ++outcomeRun;
+    const { moves, trash } = selected();
+    const rows = moves.length || trash.length ? await changeTree(moves, trash) : [el("li", { className: "muted small", textContent: "Nothing selected" })];
+    if (run === outcomeRun) $("outcome-tree").replaceChildren(...rows);
+  }, 150);
+}
+$("outcome").ontoggle = refreshOutcome;
 
 /// Affected folders as an indented tree: files in (+) and out (−) per folder, "new" if it will be created.
 async function changeTree(moves, trash) {
