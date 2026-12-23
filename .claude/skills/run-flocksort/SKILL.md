@@ -22,7 +22,7 @@ Call `node .claude/skills/run-flocksort/driver.mjs <cmd>` each time (one command
 D() { node .claude/skills/run-flocksort/driver.mjs "$@"; }
 D up                                 # start driver + app
 D root /path/to/test/folder          # set folder (skips native dialog)
-D click '#analyze'; D wait '#groups .card' 20000
+D click '#analyze'; D wait '#list .row' 20000   # then: D click '.row-pick' (a group) or '#overview' (the map)
 D eval 'return $("totals").innerText'
 D ss shot.png
 D down                               # always stop when done

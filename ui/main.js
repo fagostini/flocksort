@@ -7,7 +7,7 @@ const $ = (id) => document.getElementById(id);
 const IMG = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "avif"]);
 // Small stroke icon set (24×24). Constant strings only, so innerHTML here is safe.
 const ICONS = {
-  logo: '<path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/><path d="m3 17.5 9 5 9-5" opacity=".5"/>',
+  map: '<path d="M4 5h4c6 0 6 5 12 5M4 19h4c6 0 6-5 12-5M4 12h16"/>',
   folder: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/>',
   existing: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/><path d="M8 13h7m-2.5-2.5L15 13l-2.5 2.5"/>',
   new: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/><path d="M12 10v6m-3-3h6"/>',
@@ -40,13 +40,16 @@ const KIND = {
   new: { name: "New folder" },
   type: { name: "Sort by type" },
 };
+const VERB = { rule: "Rule: to", existing: "Join", new: "New folder", type: "Sort into" };
 const FILE_ACTIONS = [["move", "Move"], ["keep", "Keep"], ["trash", "Delete"]];
 const REF_ACTIONS = [["keep", "Keep"], ["trash", "Delete"]];
 
 let root = null;
 // Backend groups + UI state: g.on (group included), g.preview, f.action / ref.action.
 let groups = [];
-let cards = []; // per-card API: { g, setPreview }
+let sel = null; // group shown in the detail pane; null = the before/after map
+let rows = new Map(); // group -> its row in the list: { node, pick, sync }
+let cards = []; // API of the card in the detail pane (none or one): { g, setPreview, sync, setList }
 let filter = "";
 let showPreviews = localStorage.getItem("previews") === "1"; // off by default
 
@@ -312,8 +315,10 @@ $("pick").onclick = async () => {
   $("root").textContent = p;
   $("root").title = p;
   busy(null);
-  clearResults();
-  setCompact(false);
+  clearResults(el("div", { className: "empty" }, el("div", { className: "empty-icon" }, icon("folder")),
+    el("p", {}, el("strong", { textContent: "Press Analyze to see proposals for this folder." })),
+    el("p", { className: "muted", textContent: "Nothing changes until you confirm." })));
+  $("analyze").textContent = "Analyze";
   refreshUndo();
 };
 
@@ -383,9 +388,10 @@ function clearResults(message) {
   groups = [];
   cards = [];
   filter = "";
-  $("summary").hidden = true;
-  $("outcome").hidden = true;
-  $("actionbar").hidden = true;
+  sel = null;
+  rows = new Map();
+  $("list").replaceChildren();
+  ["summary", "review", "tools", "map", "actionbar"].forEach((id) => ($(id).hidden = true));
   $("groups").replaceChildren(...(message ? [message] : []));
 }
 
@@ -405,15 +411,13 @@ $("analyze").onclick = async () => {
         ...g,
         on: !allKept,
         wasKept: allKept, // skipped last time: listed apart, below the real proposals
-        preview: showPreviews,
-        collapsed: true, // one line per group: expand the ones worth a closer look
         files,
         already: g.already.map((src) => ({ src, action: "keep" })),
       };
     });
     // kept groups last, so new proposals come first
     groups.sort((a, b) => a.on === b.on ? 0 : a.on ? -1 : 1);
-    setCompact(true);
+    $("analyze").textContent = "Analyze again";
     if (groups.length) render();
     else clearResults(el("div", { className: "empty" }, el("div", { className: "empty-icon" }, icon("sparkle")),
       el("p", {}, el("strong", { textContent: "Nothing to reorganise here." })),
@@ -434,9 +438,10 @@ $("analyze").onclick = async () => {
 let dragged = null; // { from: group, src } while a tile is being dragged
 
 function rerender() {
-  const y = window.scrollY;
+  const list = $("list").scrollTop, detail = $("detail").scrollTop;
   render();
-  window.scrollTo(0, y);
+  $("list").scrollTop = list;
+  $("detail").scrollTop = detail;
 }
 
 function moveFiles(from, srcs, to) {
@@ -449,8 +454,10 @@ function moveFiles(from, srcs, to) {
     to.rule_words = []; // rules match file names, never whole folders
   }
   to.on = true;
-  to.collapsed = false;
-  if (!from.files.length) groups.splice(groups.indexOf(from), 1);
+  if (!from.files.length) {
+    groups.splice(groups.indexOf(from), 1);
+    if (sel === from) sel = to;
+  }
   rerender();
   setStatus(`${plural(moving.length, "file")} moved to “${to.label}”.`);
 }
@@ -458,7 +465,7 @@ function moveFiles(from, srcs, to) {
 function splitOff(from, srcs) {
   const label = `${from.label} 2`;
   const g = { ...from, label, kind: "new", score: 0, reason: `Split from “${from.label}” by you`,
-    target: join(parent(from.target), label), files: [], already: [], on: true, collapsed: false };
+    target: join(parent(from.target), label), files: [], already: [], on: true };
   groups.splice(groups.indexOf(from) + 1, 0, g);
   moveFiles(from, srcs, g);
 }
@@ -476,28 +483,80 @@ function groupPicker(g, label, extra, onPick) {
 }
 
 // ---------- review ----------
-// Setup panel folds to one line while reviewing results; Settings or a new folder unfolds it.
-function setCompact(on) {
-  document.querySelector(".setup").classList.toggle("compact", on);
-  $("analyze").textContent = on ? "Analyze again" : "Analyze";
-  const o = analyzeOpts();
-  $("setup-sum").textContent = [`${Math.round(o.minSim * 100)}% grouping`, o.singletons ? "loose files into type folders" : null,
-    o.semantic ? "by meaning" : null, o.ocr ? "OCR" : null].filter(Boolean).join(" · ");
-}
-$("setup-edit").onclick = () => setCompact(false);
-
 function render() {
   renderChips();
-  cards = [];
   const fresh = groups.filter((g) => !g.wasKept), old = groups.filter((g) => g.wasKept);
-  $("groups").replaceChildren(...fresh.map(renderCard), ...(old.length ? [el("details", { className: "skipped-groups" },
-    el("summary", {}, `${plural(old.length, "group")} you skipped last time`), ...old.map(renderCard))] : []));
+  rows = new Map(groups.map((g) => [g, listRow(g)]));
+  const nodes = (gs) => gs.map((g) => rows.get(g).node);
+  $("list").replaceChildren(...nodes(fresh), ...(old.length ? [el("details", { className: "skipped-groups", open: old.includes(sel) },
+    el("summary", {}, `${plural(old.length, "group")} you skipped last time`), ...nodes(old))] : []));
   syncGlobalPreview();
   syncGlobalView();
-  $("summary").hidden = false;
-  $("outcome").hidden = false;
-  $("actionbar").hidden = false;
+  ["summary", "review", "actionbar"].forEach((id) => ($(id).hidden = false));
+  applyFilter(); // also fills the detail pane
+}
+
+/// Show a group in the detail pane, or the before/after map (null).
+function select(g) {
+  sel = g;
+  setStatus("");
+  showDetail();
+  $("detail").scrollTop = 0;
+}
+
+function showDetail() {
+  cards = [];
+  $("groups").replaceChildren(...(sel ? [renderCard(sel)] : []));
+  $("tools").hidden = !sel;
+  $("map").hidden = !!sel;
+  $("overview").setAttribute("aria-current", String(!sel));
+  rows.forEach((r, g) => r.pick.setAttribute("aria-current", String(g === sel)));
   updateTotals();
+}
+$("overview").onclick = () => select(null);
+
+function setIncluded(g, on) {
+  g.on = on;
+  // re-including a remembered-Keep group: a group with nothing to move would be pointless
+  if (on && g.files.every((f) => f.action === "keep")) g.files.forEach((f) => (f.action = "move"));
+  if (sel === g) return cards[0].sync();
+  rows.get(g).sync();
+  updateTotals();
+}
+
+/// One line in the list: include box, name, count and destination. Files can be dropped on it.
+function listRow(g) {
+  const box = el("input", { type: "checkbox", attrs: { "aria-label": `Include group ${g.label}` } });
+  box.onchange = () => setIncluded(g, box.checked);
+  const count = el("span", { className: "muted small" });
+  const to = el("span", { className: "row-to small" });
+  const pick = el("button", { type: "button", className: "row-pick", onclick: () => select(g) },
+    el("span", { className: "row-top" }, el("span", { className: "row-name", textContent: g.label, title: g.label }), count), to);
+  const node = el("div", { className: `row kind-${g.kind}` }, box, pick);
+  node.dataset.kind = g.kind;
+  node.ondragover = (e) => {
+    if (!dragged || dragged.from === g) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    node.classList.add("drop");
+  };
+  node.ondragleave = (e) => { if (!node.contains(e.relatedTarget)) node.classList.remove("drop"); };
+  node.ondrop = (e) => {
+    e.preventDefault();
+    node.classList.remove("drop");
+    if (dragged) moveFiles(dragged.from, [dragged.src], g);
+  };
+  const sync = () => {
+    box.checked = g.on;
+    node.classList.toggle("off", !g.on);
+    const n = g.files.filter((f) => f.action === "move").length;
+    const w = Object.keys(g.dirs || {}).length ? "item" : "file"; // whole folders count as one item
+    count.textContent = n === g.files.length ? plural(n, w) : `${n} of ${plural(g.files.length, w)}`;
+    to.textContent = g.on ? `${VERB[g.kind]} ${where(g.target)}` : "Skipped";
+    to.title = where(g.target);
+  };
+  sync();
+  return { node, pick, sync };
 }
 
 // ⋯ menus close on any click outside them
@@ -519,7 +578,10 @@ function renderChips() {
 }
 
 function applyFilter() {
-  document.querySelectorAll(".card").forEach((c) => (c.hidden = filter !== "" && c.dataset.kind !== filter));
+  const hides = (g) => filter !== "" && g.kind !== filter;
+  rows.forEach((r, g) => (r.node.hidden = hides(g)));
+  if (sel && hides(sel)) sel = null;
+  showDetail();
 }
 
 // Previews and Grid/List are global only: one place to set them, not one per card.
@@ -539,8 +601,8 @@ $("previews").onclick = () => {
   $("many-previews").returnValue = "";
   $("many-previews").showModal();
 };
-const globalView = segmented([["grid", "Grid"], ["list", "List"]],
-  () => (localStorage.getItem("view") === "list" ? "list" : "grid"),
+const globalView = segmented([["list", "List"], ["grid", "Grid"]],
+  () => (localStorage.getItem("view") === "grid" ? "grid" : "list"),
   (v) => { localStorage.setItem("view", v); cards.forEach((c) => c.setList(v === "list")); syncGlobalView(); }, "Layout for all groups");
 $("view-all").replaceWith(globalView);
 function syncGlobalView() { globalView.sync(false); }
@@ -550,29 +612,11 @@ $("many-previews").onclose = () => { if ($("many-previews").returnValue === "ok"
 function renderCard(g) {
   const k = KIND[g.kind];
   const card = el("article", { className: `card kind-${g.kind}` });
-  card.dataset.kind = g.kind;
-  card.hidden = filter !== "" && g.kind !== filter;
-  card.ondragover = (e) => {
-    if (!dragged || dragged.from === g) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "move";
-    card.classList.add("drop");
-  };
-  card.ondragleave = (e) => { if (!card.contains(e.relatedTarget)) card.classList.remove("drop"); };
-  card.ondrop = (e) => {
-    e.preventDefault();
-    card.classList.remove("drop");
-    if (dragged) moveFiles(dragged.from, [dragged.src], g);
-  };
-
-  // Header = the plan, one line: "Song  3 of 3 files from top folder → [Song] [📁]  ⋯  Included".
-  // Kind is told by icon + colour; the longer explanation lives in tooltips.
   const sw = el("button", { className: "switch", type: "button", attrs: { role: "switch", "aria-label": `Include group ${g.label}` } },
     el("span", { className: "knob" }));
   const swLabel = el("span", { className: "switch-label small" });
-  const fold = el("button", { type: "button", className: "ghost icon-btn fold" }, icon("chevron"));
   const pct = Math.round((g.score || 0) * 100);
-  const kindIcon = el("span", { className: "kind-icon", title: `${k.name} · ${g.family}${pct ? ` · ${pct}% similar` : ""}` }, icon(g.kind));
+  const kindIcon = el("span", { className: "kind-icon", attrs: { "aria-hidden": "true" } }, icon(g.kind));
 
   const moveCount = el("strong");
   const trashNote = el("span", { className: "trash-note" });
@@ -580,14 +624,9 @@ function renderCard(g) {
   const from = sources.length === 1 ? where(sources[0]) : `${sources.length} folders`;
   const target = el("input", { type: "text", className: "target", value: g.target, spellcheck: false, placeholder: "top folder",
     attrs: { "aria-label": `Destination folder for ${g.label}` } });
-  const fit = () => (target.size = Math.max(8, target.value.length + 1)); // input as wide as its text
-  fit();
   const onTarget = () => {
-    fit();
     g.target = target.value.trim();
-    target.classList.add("edited");
-    tiles.forEach((t) => t.sync());
-    updateTotals();
+    sync();
   };
   target.oninput = onTarget;
   const browse = el("button", { type: "button", className: "ghost icon-btn", title: "Pick the destination folder",
@@ -602,10 +641,9 @@ function renderCard(g) {
       setStatus(String(e), true);
     }
   };
-  const line = el("p", { className: "plan-line small" },
-    el("span", {}, moveCount, el("span", { className: "muted", textContent: ` from ${from}` }), trashNote),
-    el("span", { className: "plan-to muted", textContent: "→" }),
-    el("span", { className: "target-box" }, target, browse));
+  const line = el("p", { className: "small" }, moveCount, el("span", { className: "muted", textContent: ` from ${from}` }), trashNote);
+  const destination = el("div", { className: "destination" },
+    el("span", { className: "small muted", textContent: "Destination folder" }), el("div", { className: "target-box" }, target, browse));
 
   // Rarely used card actions live in one ⋯ menu.
   // folders can't be deleted here (see tile), so "Delete" leaves them as they are
@@ -626,14 +664,14 @@ function renderCard(g) {
       groups.length > 1 ? groupPicker(g, "Merge into…", [], (v) => moveFiles(g, g.files.map((f) => f.src), groups[Number(v)])) : null,
       remember));
 
-  const header = el("header", {}, fold, kindIcon,
-    el("div", { className: "title" }, el("h3", { textContent: g.label, title: g.reason }), line),
+  const header = el("header", {}, kindIcon,
+    el("div", { className: "title" }, el("h2", { textContent: g.label }),
+      el("p", { className: "muted small", textContent: [k.name, g.family, pct ? `${pct}% similar` : null].filter(Boolean).join(" · ") }),
+      g.reason ? el("p", { className: "muted small", textContent: g.reason }) : null, line),
     menu, el("label", { className: "include" }, swLabel, sw));
-  fold.onclick = () => { g.collapsed = !g.collapsed; sync(); };
 
-  const hasPreviews = [...g.files, ...g.already].some((x) => !g.dirs?.[x.src] && hasPreview(x.src));
   const setList = (on) => { g.list = on; card.classList.toggle("list", on); };
-  setList(localStorage.getItem("view") === "list");
+  setList(localStorage.getItem("view") !== "grid");
 
   // image viewer list: files to move first, then those already in the destination
   const viewItems = [
@@ -661,36 +699,28 @@ function renderCard(g) {
         el("div", { className: "tiles" }, ...kept.map((t) => t.node)))
     : null;
   const body = el("div", { className: "card-body" }, active.length ? el("div", { className: "tiles" }, ...active.map((t) => t.node)) : null, keptBox, already);
-  card.append(header, body);
+  card.append(header, destination, body);
 
   function sync() {
     const n = g.files.filter((f) => f.action === "move").length;
     const del = [...g.files, ...g.already].filter((x) => x.action === "trash").length;
     card.classList.toggle("off", !g.on);
-    card.classList.toggle("collapsed", g.collapsed);
-    body.hidden = g.collapsed;
-    fold.setAttribute("aria-expanded", String(!g.collapsed));
-    fold.setAttribute("aria-label", `${g.collapsed ? "Expand" : "Collapse"} ${g.label}`);
     sw.setAttribute("aria-checked", String(g.on));
     swLabel.textContent = g.on ? "Included" : "Skipped";
     const w = Object.keys(g.dirs || {}).length ? "item" : "file"; // whole folders count as one item
     moveCount.textContent = n === g.files.length ? plural(n, w) : `${n} of ${plural(g.files.length, w)}`;
     trashNote.textContent = g.on && del ? ` · delete ${del}` : "";
     tiles.forEach((t) => t.sync());
+    rows.get(g)?.sync();
     updateTotals();
   }
   function setPreview(on) {
     g.preview = on;
     tiles.forEach((t) => t.fill());
   }
-  sw.onclick = () => {
-    g.on = !g.on;
-    // re-including a remembered-Keep group: a group with nothing to move would be pointless
-    if (g.on && g.files.every((f) => f.action === "keep")) g.files.forEach((f) => (f.action = "move"));
-    sync();
-  };
-  cards.push({ g, setPreview, hasPreviews, sync, setList });
-  setPreview(g.preview);
+  sw.onclick = () => setIncluded(g, !g.on);
+  cards.push({ g, setPreview, sync, setList });
+  setPreview(showPreviews);
   sync();
   return card;
 }
@@ -723,7 +753,7 @@ function tile(g, item, ref, openAt, cardSync, oneSource) {
     node.draggable = true;
     node.title = "Drag onto another group to move it there";
     node.ondragstart = (e) => { dragged = { from: g, src: item.src }; e.dataTransfer.setData("text/plain", item.src); e.dataTransfer.effectAllowed = "move"; };
-    node.ondragend = () => { dragged = null; document.querySelectorAll(".card.drop").forEach((c) => c.classList.remove("drop")); };
+    node.ondragend = () => { dragged = null; document.querySelectorAll(".row.drop").forEach((c) => c.classList.remove("drop")); };
   }
 
   return {
@@ -756,14 +786,6 @@ const setShown = (on) => () => {
 $("inc-all").onclick = setShown(true);
 $("skip-all").onclick = setShown(false);
 
-const foldShown = (collapsed) => () => cards.forEach((c) => {
-  if (filter && c.g.kind !== filter) return;
-  c.g.collapsed = collapsed;
-  c.sync();
-});
-$("expand-all").onclick = foldShown(false);
-$("collapse-all").onclick = foldShown(true);
-
 // ---------- totals & apply ----------
 function selected() {
   const on = groups.filter((g) => g.on);
@@ -784,23 +806,85 @@ function updateTotals() {
   if (trash.length) parts.push(el("span", { className: "danger" }, el("strong", { textContent: plural(trash.length, "file") }), " will be deleted (to Trash)"));
   $("totals").replaceChildren(...(parts.length ? parts.flatMap((p, i) => (i ? [" · ", p] : [p])) : [el("span", { className: "muted", textContent: "Nothing selected" })]));
   $("apply").disabled = !moves.length && !trash.length;
-  refreshOutcome();
+  refreshMap();
 }
 
-// "Folders after the change" panel: same tree as the confirm dialog, built only while open.
-// Debounced: one render fires many card syncs, and the tree asks the backend which folders are new.
-let outcomeTimer, outcomeRun = 0;
-function refreshOutcome() {
-  clearTimeout(outcomeTimer);
-  if (!$("outcome").open) return;
-  outcomeTimer = setTimeout(async () => {
-    const run = ++outcomeRun;
-    const { moves, trash } = selected();
-    const rows = moves.length || trash.length ? await changeTree(moves, trash) : [el("li", { className: "muted small", textContent: "Nothing selected" })];
-    if (run === outcomeRun) $("outcome-tree").replaceChildren(...rows);
-  }, 150);
+// ---------- before/after map ----------
+// Debounced: one render fires many syncs, and the map asks the backend which folders are new.
+let mapTimer, mapRun = 0;
+function refreshMap() {
+  clearTimeout(mapTimer);
+  const run = ++mapRun; // also drops an answer still on its way
+  if (sel || !groups.length) return;
+  mapTimer = setTimeout(async () => {
+    const flows = mapFlows();
+    const missing = new Set(await invoke("missing_dirs", { root, dirs: flows.filter((f) => !f.trash).map((f) => f.dir) }).catch(() => []));
+    if (run !== mapRun) return;
+    $("map").replaceChildren(
+      el("div", { className: "map-head" }, el("h2", { textContent: "Now" }), el("h2", { textContent: "After" })),
+      ...(flows.length ? flows.map((f) => flowRow(f, missing.has(f.dir))) : [el("p", { className: "muted", textContent: "Nothing selected: every file stays where it is." })]));
+  }, 60);
 }
-$("outcome").ontoggle = refreshOutcome;
+
+/// One flow per destination: the included groups feeding it. Files to delete flow into the Trash, last.
+function mapFlows() {
+  const flows = new Map(), bin = [];
+  for (const g of groups) {
+    if (!g.on || (filter && g.kind !== filter)) continue;
+    const moving = g.files.filter((f) => f.action === "move");
+    if (moving.length) {
+      const dir = g.target.trim();
+      if (!flows.has(dir)) flows.set(dir, { dir, parts: [] });
+      flows.get(dir).parts.push({ g, files: moving });
+    }
+    const trashed = [...g.files, ...g.already].filter((x) => x.action === "trash");
+    if (trashed.length) bin.push({ g, files: trashed });
+  }
+  return [...flows.values(), ...(bin.length ? [{ trash: true, parts: bin }] : [])];
+}
+
+const LINE = 20, PAD = 8, GAP = 6, CARD = 64; // px, shared by the bands and the shapes joining them to the folder
+/// File bands on the left, funnelling into one folder on the right.
+function flowRow({ dir, trash, parts }, isNew) {
+  const total = parts.reduce((t, p) => t + p.files.length, 0);
+  const bands = parts.map((p) => {
+    const shown = p.files.length <= 4 ? p.files : p.files.slice(0, 3); // never "1 more"
+    return { ...p, shown, more: p.files.length - shown.length, kind: trash ? "trash" : p.g.kind,
+      h: 2 * PAD + LINE * (1 + shown.length + (p.files.length > shown.length ? 1 : 0)) };
+  });
+  const left = bands.reduce((t, b) => t + b.h, 0) + GAP * (bands.length - 1);
+  const height = Math.max(left, CARD), top = (height - CARD) / 2;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 100 ${height}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  let y = (height - left) / 2, at = top;
+  for (const b of bands) {
+    const share = (CARD * b.files.length) / total;
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("class", `kind-${b.kind}`);
+    path.setAttribute("d", `M0 ${y}C50 ${y} 50 ${at} 100 ${at}V${at + share}C50 ${at + share} 50 ${y + b.h} 0 ${y + b.h}Z`);
+    svg.append(path);
+    y += b.h + GAP;
+    at += share;
+  }
+  const word = parts.some((p) => p.files.some((f) => p.g.dirs?.[f.src])) ? "item" : "file";
+  const subs = new Set(parts.flatMap((p) => p.files.map((f) => f.sub).filter(Boolean))).size;
+  const note = trash ? `${plural(total, "file")} deleted`
+    : `${plural(total, word)} moved in${subs ? `, across ${plural(subs, "subfolder")}` : ""}`;
+  const row = el("div", { className: "flow" },
+    el("div", { className: "bands" }, ...bands.map((b) => el("button", { type: "button", className: `band kind-${b.kind}`, title: `Review ${b.g.label}`,
+      onclick: () => { select(b.g); const r = rows.get(b.g); r.node.closest("details")?.setAttribute("open", ""); r.pick.focus(); } },
+      el("strong", { textContent: b.g.label }),
+      ...b.shown.map((f) => el("span", { textContent: base(f.src), title: f.src })),
+      b.more ? el("span", { className: "muted", textContent: `and ${b.more} more` }) : null))),
+    svg,
+    el("div", { className: `flow-to kind-${trash ? "trash" : parts[0].g.kind}` }, icon(trash ? "trash" : isNew ? "new" : "folder"),
+      el("div", {}, el("strong", { textContent: trash ? "Trash" : where(dir), title: trash ? "" : where(dir) }), el("span", { className: "muted small", textContent: note })),
+      isNew ? el("span", { className: "tag new-tag", textContent: "new" }) : null));
+  row.style.height = `${height}px`;
+  return row;
+}
 
 /// Affected folders as an indented tree: files in (+) and out (−) per folder, "new" if it will be created.
 async function changeTree(moves, trash) {

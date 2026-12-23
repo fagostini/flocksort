@@ -11,8 +11,10 @@
     "windows": [
       {
         "title": "Flocksort — offline file re-organiser",
-        "width": 1100,
-        "height": 780,
+        "width": 1240,
+        "height": 820,
+        "minWidth": 900,
+        "minHeight": 560,
         "dragDropEnabled": false
       }
     ],

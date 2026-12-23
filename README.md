@@ -57,19 +57,19 @@ Needs Rust 1.85+ and the [platform prerequisites](#requirements). The first time
 - **Create new folder:** scattered files, or files mixed into a cluttered folder like `Downloads`, get their own folder.
 - **Year subfolders** for large groups spanning several years (EXIF capture date for photos).
 - **Sort loose files by type:** files at the top level with nothing similar go to `Documents/`, `Images/`, … (optional).
-- Every proposal explains **why** it was made and shows a **similarity score** (hover the group's name and icon).
+- Every proposal explains **why** it was made and shows a **similarity score**.
 
 ### 👀 Review & control
 
-- One colour-coded card per group whose header reads as a single line: *N files from X* **→** *folder Y*.
-- **Folders after the change**: an optional panel above the groups shows the resulting folder tree (+ in, − out, **new** folders), updated as you edit.
-- **Previews on demand**: off by default (fast, and nothing is loaded until you ask). Turn them on with the **Previews** switch in the toolbar (remembered between sessions). Photos use the small thumbnail embedded by the camera when there is one (fast in big photo folders, and the only preview for HEIC and RAW files); PDFs show their first page (with `pdftoppm` installed) and other documents the first lines of their text. Previews load only as tiles scroll into view. A full-size viewer (←/→ to browse) is available any time by clicking an image tile.
+- **Three panes**: folder and settings on the left, the list of groups in the middle, the selected group's files on the right.
+- **Before and after**: a map of the whole plan, shown first after Analyze. Coloured bands run from the files as they are now to the folder they will end up in (**new** folders are marked, files to delete flow into the Trash). It updates as you edit; click a band to review that group.
+- **Previews on demand**: off by default (fast, and nothing is loaded until you ask). Turn them on with the **Previews** switch above the files (remembered between sessions). Photos use the small thumbnail embedded by the camera when there is one (fast in big photo folders, and the only preview for HEIC and RAW files); PDFs show their first page (with `pdftoppm` installed) and other documents the first lines of their text. Previews load only as tiles scroll into view. A full-size viewer (←/→ to browse) is available any time by clicking an image tile.
 - **Side-by-side comparison**: for "join existing folder" proposals, the files already in that folder are shown under the files to move.
-- **Destination folder**: click the folder name in the card header to type a path, or the folder icon next to it to pick one with the system dialog. Only folders inside the chosen folder are accepted.
-- **Cards start collapsed**, one line each, so the list is easy to scan; expand a card to see its files, or **Expand / Collapse** all from the toolbar. Files already set to Keep (e.g. remembered from last time) fold into a "N files kept where they are" section inside the card, and groups you skipped last time are listed apart at the bottom, collapsed, so the new proposals come first.
-- Per-file **Move / Keep / Delete** choice (shown when you point at a file, and always on files not simply moving), per-group on/off switch, bulk include/skip, and filter chips by proposal type. The card's **⋯** menu holds **Set all**, **Merge into…** and **Remember**.
-- **Edit groups**: drag a file onto another card to move it there, or use the file's **Group…** menu (keyboard-friendly), which also offers **New group** to split it off. **Merge into…** (card **⋯** menu) moves all its files into another group. Moved files go into the destination group's folder.
-- **Rules**: tick **Remember** in a group's **⋯** menu and, after you apply, files of that type whose names contain the same words (e.g. *invoice enel*) are proposed for that folder on every later Analyze, first and in their own *Matches your rule* cards. You still review everything. Rules live in the folder (`.flocksort-rules.json`); see or forget them under **Advanced**, or with `flocksort-cli rules`.
+- **Destination folder**: type a path in the **Destination folder** field, or the folder icon next to it to pick one with the system dialog. Only folders inside the chosen folder are accepted.
+- **One line per group** in the list, with its file count and destination. Files already set to Keep (e.g. remembered from last time) fold into a "N files kept where they are" section inside the group, and groups you skipped last time are listed apart at the bottom, collapsed, so the new proposals come first.
+- Per-file **Move / Keep / Delete** choice (always visible in List; in Grid, when you point at a file), a checkbox per group, bulk include/skip, and filters by proposal type. The group's **⋯** menu holds **Set all**, **Merge into…** and **Remember**.
+- **Edit groups**: drag a file onto another group in the list to move it there, or use the file's **Group…** menu (keyboard-friendly), which also offers **New group** to split it off. **Merge into…** (**⋯** menu) moves all its files into another group. Moved files go into the destination group's folder.
+- **Rules**: tick **Remember** in a group's **⋯** menu and, after you apply, files of that type whose names contain the same words (e.g. *invoice enel*) are proposed for that folder on every later Analyze, first and in their own *Matches your rule* groups. You still review everything. Rules live in the folder (`.flocksort-rules.json`); see or forget them under **Advanced**, or with `flocksort-cli rules`.
 - **Watch mode** (optional, while the app is open): **Watch this folder** moves *new* files (created after watching started; files moved around by you, apply or undo are never treated as new) that match a rule automatically, once they've been unchanged for a minute. Files that were there when watching started are never touched, nothing is deleted or overwritten, and each batch can be undone like any apply. `flocksort-cli watch <folder>` does the same from a terminal.
 - **Remembers kept files** per folder: files you chose to keep are pre-set to Keep on the next scan.
 - **Delete duplicates**: files already in the destination can be marked **Delete** too, e.g. after spotting a duplicate in the comparison row.
@@ -137,7 +137,7 @@ Download the package for your distribution from the [latest release](https://git
 
 For OCR and PDF page previews, also install `tesseract` and `poppler-utils` (optional, see [Requirements](#requirements)). The packages are built on Ubuntu 24.04 for x86-64, so they need a distribution of the same age or newer.
 
-The window header shows the version and the commit it was built from, e.g. *Flocksort 0.1.0 (414d974)*; please include it when reporting a bug.
+The sidebar shows the version and the commit it was built from, e.g. *Flocksort 0.1.0 (414d974)*; please include it when reporting a bug.
 
 ### From source
 
@@ -198,24 +198,24 @@ cargo test
 
 3. **Analyze**: the folder is scanned in three stages: count files, read names & contents, group similar files. On large folders a progress bar shows the current stage and percentage; **Cancel** stops the scan without changing anything.
 4. **Folders are kept whole at first.** Every subfolder of the chosen folder is proposed as one unit, judged by all files anywhere inside it, so a tidy folder moves as a whole instead of being split up, and loose files similar to a folder are proposed to join it. Click a folder in the **kept whole** list (or **Look inside** on a folder tile) to have its own contents proposed one by one; its subfolders then become units in turn. **Look inside all** works file by file everywhere. Folders can be moved or kept, not deleted. The command-line tool always works file by file.
-5. **Review the proposals.** Cards start collapsed, one line per group. Open **Folders after the change** for the resulting tree at a glance. Each card shows:
-   - its name (the most typical words in the group, e.g. *Invoice Enel*), and a switch to include or skip the whole group
+5. **Review the proposals.** **Before and after** shows the whole plan at a glance. Pick a group in the list to see:
+   - its name (the most typical words in the group, e.g. *Invoice Enel*), and a switch to include or skip the whole group (also the checkbox in the list)
    - the kind of proposal (colour-coded):
      - 🟩 **Move to existing folder**: most of the group already lives in one folder, so the stragglers join it.
      - 🟧 **Create new folder**: the files are scattered, or mixed with unrelated files, so a new folder is proposed inside the deepest folder they share. Groups of 15+ files spanning several years are split into year subfolders (EXIF date for photos, modification date otherwise).
      - 🟪 **Sort by type**: loose top-level files with nothing similar.
-   - why it was proposed and how similar the files are (hover the name and icon)
-   - the plan, in the header: *N files from …* **→** a destination folder (relative to the chosen folder). Click the path to edit it, or the folder icon to pick one
-   - a tile per file; **Move / Keep / Delete** and **Group…** appear when you point at it. A tile only notes its origin or destination when it differs from the header's
+   - why it was proposed and how similar the files are
+   - how many files move and from where, and the **Destination folder** (relative to the chosen folder): edit the path, or use the folder icon to pick one
+   - its files, each with **Move / Keep / Delete**; **Group…** appears when you point at a file. A file only notes its origin or destination when it differs from the group's
    - for "join existing folder": the files already there, for comparison, each with **Keep / Delete**
    - a **⋯** menu with **Set all** (Move / Keep / Delete the whole group), **Merge into…** and **Remember**.
 
-   **Grid / List** in the toolbar switches between tiles and one row per file with a small preview.
-   Previews are off by default: switch on **Previews** in the toolbar. Photos show an image, documents a text snippet.
+   **List / Grid** above the files switches between one row per file and tiles.
+   Previews are off by default: switch on **Previews** there. Photos show an image, documents a text snippet.
    Click an image tile to open the full-size viewer: browse with ← / →, and choose Move / Keep / Delete from there too.
    Files you leave on **Keep** (or in a skipped group) when you apply are remembered for that folder: the next Analyze shows them again but already set to Keep, and groups where every file was kept start skipped, at the bottom. Set a file back to Move to forget it.
-   To fix a grouping, drag a file onto another card, or pick a group (or **New group**) in the file's **Group…** menu; **Merge into…** in a card's **⋯** menu joins two groups. A group left empty disappears, and edits last until the next Analyze.
-   The filter chips (*All / Join existing folder / New folder / Sort by type*) only change what you see; **Include all shown / Skip all shown** act on the visible cards.
+   To fix a grouping, drag a file onto another group in the list, or pick a group (or **New group**) in the file's **Group…** menu; **Merge into…** in a group's **⋯** menu joins two groups. A group left empty disappears, and edits last until the next Analyze.
+   The filters in the sidebar (*All / Join existing folder / New folder / Sort by type*) only change what you see; **Include all / Skip all** act on the groups shown.
 6. **Review & apply…**: the bottom bar shows how many files will be moved and deleted. The confirmation shows the affected folders as a tree, with +N files in, −N out, and **new** on folders that will be created, plus, in red, every file going to the Trash. Everything included is applied, whatever the current filter.
 7. **Undo last apply**: puts every moved file back where it was and removes folders the app created, if they are now empty. Repeat it to undo earlier applies. **Cancel** stops it; the files not yet restored stay in the log for the next Undo. Deleted files are not restored by Undo: restore them from your system Trash.
 
