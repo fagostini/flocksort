@@ -872,7 +872,9 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
         });
     }
     if opts.semantic {
-        misses += embed_missing(&mut files, &keys, &mut fresh, opts, progress, cancel)?;
+        let embedded = embed_missing(&mut files, &keys, &mut fresh, opts, progress, cancel);
+        release_memory(); // also after an error or cancel: the model is unloaded by now
+        misses += embedded?;
     }
     // Rewrite only if something changed. A read-only folder just means no cache.
     if misses > 0 || fresh.files.len() != loaded || old.model != fresh.model {
@@ -885,7 +887,7 @@ fn scan(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Re
 // ---------- meaning embeddings (optional; model downloaded once, on request) ----------
 
 const MODEL_READY: &str = "flocksort-model-ready";
-const EMBED_BATCH: usize = 32;
+const EMBED_BATCH: usize = 8;
 const EMBED_WORDS: usize = 200;
 
 /// A downloadable meaning model.
@@ -970,9 +972,21 @@ fn embed_input(f: &FileInfo) -> String {
     f.name_tokens.iter().chain(f.content_tokens.iter().take(EMBED_WORDS)).map(String::as_str).collect::<Vec<_>>().join(" ")
 }
 
+/// Hand freed memory back to the system. glibc otherwise keeps close to 1 GB after the model unloads.
+fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only returns unused heap pages; it takes no pointers and is thread-safe.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Embed files that have words but no cached embedding; returns how many were computed.
 fn embed_missing(files: &mut [FileInfo], keys: &[Option<String>], cache: &mut Cache, opts: &Opts, progress: Progress, cancel: &AtomicBool) -> Result<usize, String> {
-    let todo: Vec<usize> = (0..files.len()).filter(|&i| files[i].embedding.is_none() && !embed_input(&files[i]).is_empty()).collect();
+    let mut todo: Vec<usize> = (0..files.len()).filter(|&i| files[i].embedding.is_none() && !embed_input(&files[i]).is_empty()).collect();
+    // A batch is padded to its longest text, so similar lengths go together. Longest first: the
+    // progress bar speeds up rather than stalling near the end.
+    todo.sort_by_cached_key(|&i| std::cmp::Reverse(embed_input(&files[i]).len()));
     if todo.is_empty() {
         return Ok(0);
     }

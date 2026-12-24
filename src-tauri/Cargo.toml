@@ -24,6 +24,9 @@ kodama = "0.3"
 trash = "5" # "delete" = move to the system Trash / Recycle Bin, recoverable
 fastembed = "7.7.1"
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2" # malloc_trim: give memory back after the meaning model unloads
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

@@ -1397,6 +1397,7 @@ dependencies = [
  "fastembed",
  "kamadak-exif",
  "kodama",
+ "libc",
  "lopdf",
  "pdf-extract",
  "serde",
