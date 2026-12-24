@@ -245,8 +245,9 @@ select.regroup { font-size: 12px; padding: 3px 6px; min-height: 0; height: auto;
 /* ---------- file tiles ---------- */
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-top: 12px; }
 .tiles.compact { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-top: 8px; }
-.tile { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 11px; overflow: hidden; background: var(--panel);
-  transition: opacity .15s, border-color .15s, box-shadow .15s, background .15s; }
+.tile { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 11px; overflow: hidden; background: var(--panel); }
+/* no transitions on tiles: skipping a group animates every one at once, which froze groups of thousands */
+.tile button { transition: none; }
 .tile:hover { box-shadow: var(--shadow-lg); }
 .tile:not(.ref)[data-action=move] { border-color: color-mix(in srgb, var(--k) 45%, var(--line)); }
 .thumb { display: grid; place-items: center; aspect-ratio: 4 / 3; width: 100%; padding: 0; border: none; border-radius: 0; background: var(--sunken); overflow: hidden; }

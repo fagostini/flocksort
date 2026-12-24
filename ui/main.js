@@ -341,9 +341,8 @@ $("watch").onchange = () => {
   setStatus($("watch").checked ? "Watching: new files matching your rules will be moved here automatically." : "Stopped watching.");
 };
 listen("auto-moved", ({ payload }) => {
-  // proposals on screen may list files that just moved: drop them (Analyze again for fresh ones)
-  if (payload.moved && groups.length) clearResults();
-  report(`Watch moved ${plural(payload.moved, "new file")} by your rules. Undo puts ${payload.moved === 1 ? "it" : "them"} back.${groups.length ? "" : " Analyze again for up-to-date proposals."}`, payload.errors);
+  const dropped = dropFiles(new Set(payload.files));
+  report(`Watch moved ${plural(payload.moved, "new file")} by your rules. Undo puts ${payload.moved === 1 ? "it" : "them"} back.${dropped ? ` ${plural(dropped, "file")} left your proposals; your other changes are kept.` : ""}`, payload.errors);
   refreshUndo();
 });
 
@@ -460,6 +459,26 @@ function moveFiles(from, srcs, to) {
   }
   rerender();
   setStatus(`${plural(moving.length, "file")} moved to “${to.label}”.`);
+}
+
+/// Files that watch just moved leave the proposals; everything else the user set stays. Returns how many left.
+function dropFiles(gone) {
+  const count = () => groups.reduce((n, g) => n + g.files.length + g.already.length, 0);
+  const before = count();
+  for (const g of groups) {
+    g.files = g.files.filter((f) => !gone.has(f.src));
+    g.already = g.already.filter((f) => !gone.has(f.src));
+  }
+  const dropped = before - count();
+  if (!dropped) return 0;
+  // these two show the old proposals: reopen them for the current ones
+  if ($("confirm").open) $("confirm").close("");
+  if ($("viewer").open) $("viewer").close();
+  groups = groups.filter((g) => g.files.length);
+  if (!groups.includes(sel)) sel = null;
+  if (groups.length) rerender();
+  else clearResults();
+  return dropped;
 }
 
 function splitOff(from, srcs) {

@@ -1400,7 +1400,8 @@ pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool
         });
     }
     // Words shared by every file's name; a rule saved from the group matches files with all of them.
-    let tokens: HashMap<&str, &Vec<String>> = files.iter().map(|f| (f.rel.as_str(), &f.name_tokens)).collect();
+    // Folders kept whole don't count: rules match files, whatever their destination folder is called.
+    let tokens: HashMap<&str, &Vec<String>> = files.iter().filter(|f| f.files_in == 0).map(|f| (f.rel.as_str(), &f.name_tokens)).collect();
     for g in groups.iter_mut().filter(|g| g.kind != "rule" && g.kind != "type") {
         let mut names = g.files.iter().map(|f| f.src.as_str()).chain(g.already.iter().map(String::as_str)).filter_map(|s| tokens.get(s));
         let mut common: Vec<String> = names.next().map(|t| t.to_vec()).unwrap_or_default();
@@ -1410,12 +1411,12 @@ pub fn analyze(root: &Path, opts: &Opts, progress: Progress, cancel: &AtomicBool
         common.dedup();
         g.rule_words = common;
     }
-    // Which members are folders, for the UI. Rules only match files, so none for folder groups.
+    // Which members are folders, for the UI. Rules only match files, so none for groups that move folders.
     let units: HashMap<&str, usize> = files.iter().filter(|f| f.files_in > 0).map(|f| (f.rel.as_str(), f.files_in)).collect();
     for g in &mut groups {
         g.dirs = g.files.iter().map(|f| f.src.as_str()).chain(g.already.iter().map(String::as_str))
             .filter_map(|s| units.get(s).map(|&n| (s.to_string(), n))).collect();
-        if !g.dirs.is_empty() {
+        if g.files.iter().any(|f| g.dirs.contains_key(&f.src)) {
             g.rule_words.clear();
         }
     }
@@ -2186,6 +2187,7 @@ mod tests {
         assert_eq!(g.kind, "existing");
         assert_eq!(g.files.iter().map(|f| f.src.as_str()).collect::<Vec<_>>(), ["invoice_enel_04.pdf"]);
         assert_eq!(g.dirs.get("Invoices"), Some(&3));
+        assert_eq!(g.rule_words, ["invoice", "enel"], "joining a folder kept whole can still be remembered");
         assert!(groups.iter().flat_map(|g| &g.files).all(|f| !f.src.contains('/')), "{groups:#?}");
 
         // a saved rule still reaches a file inside a folder kept whole

@@ -18,6 +18,8 @@ struct Watching(std::sync::Mutex<Option<Arc<AtomicBool>>>);
 #[derive(Serialize, Clone)]
 struct AutoMoved {
     moved: usize,
+    /// Old paths of the files that left, so the page can drop just those from its proposals.
+    files: Vec<String>,
     errors: Vec<String>,
 }
 
@@ -50,7 +52,8 @@ fn watch(app: AppHandle, watching: State<Watching>, root: String, ignore: Vec<St
             let moves = organizer::rule_moves(&root, &ignore, &mut known, organizer::WATCH_SETTLE);
             if !moves.is_empty() {
                 let r = organizer::apply(&root, &moves, &[], &|_, _, _| {}, &never);
-                let _ = app.emit("auto-moved", AutoMoved { moved: r.moved, errors: r.errors });
+                let files = moves.into_iter().map(|m| m.src).filter(|s| !root.join(s).exists()).collect();
+                let _ = app.emit("auto-moved", AutoMoved { moved: r.moved, files, errors: r.errors });
             }
         }
     });
